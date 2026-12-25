@@ -1,30 +1,37 @@
 namespace tubo.app.theme
 
-// Paleta oscura neutra con acento rojo.
+// Paleta oscura auténtica estilo YouTube.
 
 pub fn page() -> ui.Color { ui.Color.srgb(0x0f, 0x0f, 0x0f, 1.0) }
-pub fn hover() -> ui.Color { ui.Color.srgb(0x2a, 0x2a, 0x2a, 1.0) }
-pub fn selected() -> ui.Color { ui.Color.srgb(0x33, 0x33, 0x33, 1.0) }
+pub fn header() -> ui.Color { ui.Color.srgb(0x0f, 0x0f, 0x0f, 1.0) }
+pub fn hover() -> ui.Color { ui.Color.srgb(0x27, 0x27, 0x27, 1.0) }
+pub fn selected() -> ui.Color { ui.Color.srgb(0x30, 0x30, 0x30, 1.0) }
 pub fn text() -> ui.Color { ui.Color.srgb(0xf1, 0xf1, 0xf1, 1.0) }
-pub fn text2() -> ui.Color { ui.Color.srgb(0xc4, 0xc4, 0xc4, 1.0) }
-pub fn muted() -> ui.Color { ui.Color.srgb(0x8a, 0x8a, 0x8a, 1.0) }
-pub fn accent() -> ui.Color { ui.Color.srgb(0xff, 0x33, 0x33, 1.0) }
-pub fn accent_dim() -> ui.Color { ui.Color.srgb(0xc8, 0x00, 0x00, 1.0) }
+pub fn text2() -> ui.Color { ui.Color.srgb(0xaa, 0xaa, 0xaa, 1.0) }
+pub fn muted() -> ui.Color { ui.Color.srgb(0x90, 0x90, 0x90, 1.0) }
+pub fn yt_red() -> ui.Color { ui.Color.srgb(0xff, 0x00, 0x33, 1.0) }
+pub fn yt_red_hover() -> ui.Color { ui.Color.srgb(0xff, 0x2a, 0x4d, 1.0) }
+pub fn accent() -> ui.Color { ui.Color.srgb(0xff, 0x00, 0x33, 1.0) }
+pub fn accent_dim() -> ui.Color { ui.Color.srgb(0xcc, 0x00, 0x22, 1.0) }
 pub fn error() -> ui.Color { ui.Color.srgb(0xff, 0x7a, 0x7a, 1.0) }
-pub fn border() -> ui.Color { ui.Color.srgb(0x3a, 0x3a, 0x3a, 1.0) }
+pub fn border() -> ui.Color { ui.Color.srgb(0x30, 0x30, 0x30, 1.0) }
 pub fn track() -> ui.Color { ui.Color.srgb(0x1f, 0x1f, 0x1f, 1.0) }
 pub fn thumb() -> ui.Color { ui.Color.srgb(0x66, 0x66, 0x66, 1.0) }
-pub fn input_bg() -> ui.Color { ui.Color.srgb(0x1c, 0x1c, 0x1c, 1.0) }
+pub fn input_bg() -> ui.Color { ui.Color.srgb(0x12, 0x12, 0x12, 1.0) }
+pub fn search_btn() -> ui.Color { ui.Color.srgb(0x22, 0x22, 0x22, 1.0) }
+pub fn search_btn_hover() -> ui.Color { ui.Color.srgb(0x32, 0x32, 0x32, 1.0) }
 pub fn white() -> ui.Color { ui.Color.srgb(0xff, 0xff, 0xff, 1.0) }
-pub fn thumb_ph() -> ui.Color { ui.Color.srgb(0x22, 0x22, 0x22, 1.0) }
+pub fn thumb_ph() -> ui.Color { ui.Color.srgb(0x1d, 0x1d, 0x1d, 1.0) }
 pub fn thumb_ph_text() -> ui.Color { ui.Color.srgb(0x55, 0x55, 0x55, 1.0) }
-pub fn bar() -> ui.Color { ui.Color.srgb(0x17, 0x17, 0x17, 1.0) }
-pub fn btn() -> ui.Color { ui.Color.srgb(0x2c, 0x2c, 0x2c, 1.0) }
-pub fn btn_hover() -> ui.Color { ui.Color.srgb(0x42, 0x42, 0x42, 1.0) }
-pub fn badge_bg() -> ui.Color { ui.Color.srgb(0x00, 0x00, 0x00, 0.80) }
-pub fn live_bg() -> ui.Color { ui.Color.srgb(0xcc, 0x00, 0x00, 0.92) }
-pub fn audio_bg() -> ui.Color { ui.Color.srgb(0x1f, 0x4d, 0x3a, 1.0) }
+pub fn bar() -> ui.Color { ui.Color.srgb(0x0c, 0x0c, 0x0c, 0.96) }
+pub fn btn() -> ui.Color { ui.Color.srgb(0x27, 0x27, 0x27, 1.0) }
+pub fn btn_hover() -> ui.Color { ui.Color.srgb(0x3f, 0x3f, 0x3f, 1.0) }
+pub fn badge_bg() -> ui.Color { ui.Color.srgb(0x00, 0x00, 0x00, 0.82) }
+pub fn live_bg() -> ui.Color { ui.Color.srgb(0xcc, 0x00, 0x22, 0.94) }
+pub fn audio_bg() -> ui.Color { ui.Color.srgb(0x1b, 0x43, 0x32, 1.0) }
 pub fn audio_text() -> ui.Color { ui.Color.srgb(0x7e, 0xf2, 0xb8, 1.0) }
-pub fn pill_bg() -> ui.Color { ui.Color.srgb(0x22, 0x22, 0x22, 1.0) }
-pub fn pill_hover() -> ui.Color { ui.Color.srgb(0x34, 0x34, 0x34, 1.0) }
-pub fn seek_track() -> ui.Color { ui.Color.srgb(0x38, 0x38, 0x38, 1.0) }
+pub fn pill_bg() -> ui.Color { ui.Color.srgb(0x27, 0x27, 0x27, 1.0) }
+pub fn pill_hover() -> ui.Color { ui.Color.srgb(0x3f, 0x3f, 0x3f, 1.0) }
+pub fn seek_track() -> ui.Color { ui.Color.srgb(0xff, 0xff, 0xff, 0.25) }
+pub fn avatar_bg() -> ui.Color { ui.Color.srgb(0x36, 0x36, 0x36, 1.0) }
+pub fn black() -> ui.Color { ui.Color.srgb(0x00, 0x00, 0x00, 1.0) }

@@ -1,21 +1,19 @@
 # Tubo
 
-Navegador mínimo y rápido de YouTube sin Chromium, escrito en [Blood](https://bloodlang.dev) con interfaz nativa (`pkg/ui`).
-Busca videos directo por YouTube InnerTube (con fallback a `yt-dlp`), baja miniaturas con un pool WinHTTP keep-alive y los reproduce en `mpv`. Sin WebView, sin Electron, sin navegador.
+Navegador mínimo y rápido de YouTube **de una sola ventana** sin Chromium, escrito en [Blood](https://bloodlang.dev) con interfaz nativa (`pkg/ui`).
+Busca videos directo por YouTube InnerTube (con fallback a `yt-dlp`), baja miniaturas con un pool WinHTTP keep-alive y reproduce el video con `mpv` **embebido directamente dentro de la misma ventana** (`--wid` + recorte transparente en DirectComposition). Sin WebView, sin Electron, sin navegador, sin ventana aparte.
 
 ## Qué hace
 
-- **Búsqueda asíncrona instantánea**: WinHTTP nativo con gzip/deflate + keep-alive contra YouTube InnerTube (`/youtubei/v1/search`) en hilo de fondo (sin congelar la UI). Si no hay respuesta o falla, cae automáticamente a `yt-dlp` oculto (`CREATE_NO_WINDOW`).
-- **Caché en memoria y paginación**: re-búsquedas instantáneas (0 ms, LRU de 16 consultas) y botón **"Cargar más resultados"** usando tokens de continuación.
-- **Cancelación y URLs directas**: botón **Cancelar** / `Esc` mientras busca; pegar una URL de YouTube (`watch?v=`, `youtu.be/`, `shorts/`, `live/`, `embed/`, `m.`, `music.`) la reproduce al instante.
-- **Lista rica y redimensionable**: ventana redimensionable, miniatura con badge de duración o **EN VIVO**, título limpio sin emojis (O(N) en un paso), meta precalculada, botón **Copiar** URL al portapapeles, barra de scroll clickeable, y navegación con `↑ ↓`, `RePág/AvPág`, `Enter` y `Esc`.
+- **Una sola ventana real**: el video de `mpv` (D3D11 + `hwdec=auto-safe`) se embebe en un `HWND` hijo dentro de `Tubo` a través de un recorte transparente (`alpha = 0`) en la capa DirectComposition de `pkg/ui`. Nunca abre una segunda ventana.
+- **Reproductor y logo estilo YouTube**:
+  - Logo propio de Tubo (píldora roja `#ff0033` + triángulo blanco) en el encabezado, en la pantalla inicial y como icono `HICON` de ventana/barra de tareas.
+  - Vista **Watch** idéntica a YouTube: video 16:9 (click = pausa, doble click = pantalla completa), barra de progreso roja clickeable con punto de seek, iconos vectoriales (`Play`/`Pause`, `Siguiente`, `Volumen` + slider interactivo/mute), tiempo `0:03 / 3:33` o `EN VIVO`, `-10`/`+10`, selector de calidad (`1080p` / `720p` / `1440p` / `Audio`), **modo Teatro**, **pantalla completa real en la misma ventana** (`Esc` para salir), bloque de info con avatar + `Copiar enlace` + `Resultados`, y panel lateral **"A continuación"**.
+  - Al volver a resultados mientras reproduce, muestra una **mini-barra** al pie con botón **Ver**.
+- **Búsqueda asíncrona instantánea**: WinHTTP nativo con gzip/deflate + keep-alive contra YouTube InnerTube (`/youtubei/v1/search`) en hilo de fondo (sin congelar la UI). Fallback automático a `yt-dlp` oculto (`CREATE_NO_WINDOW`).
+- **Caché en memoria, paginación y URLs directas**: LRU de 16 búsquedas (0 ms), botón **"Cargar más resultados"**, y reproducción inmediata al pegar una URL de YouTube (`watch?v=`, `youtu.be/`, `shorts/`, `live/`, `embed/`, `m.`, `music.`).
 - **Miniaturas optimizadas**: pool de 4 workers WinHTTP keep-alive con escritura atómica (`.tmp -> .jpg`), decodificación priorizada por el viewport visible (`pkg/image`, 240×135) y poda automática en segundo plano (máx. 250 archivos en `%TEMP%\tubo-thumbs`).
-- **Calidad y modo Audio**: selector cíclico `1080p` / `720p` / `1440p` / `Audio` (persistido). En modo **Audio** lanza `mpv` con `--no-video --force-window=no`.
 - **Historial persistente**: en `%LOCALAPPDATA%\tubo\history.json` (búsquedas recientes como pills clickeables y videos vistos recientemente en la pantalla inicial).
-- **Reproducción y barra IPC en vivo**:
-  - Cambio instantáneo de video vía IPC `loadfile` (sin matar/relanzar `mpv` cuando el modo video/audio no cambió).
-  - Polling IPC bidireccional en segundo plano: barra de progreso **clickeable para seek**, tiempo actual / duración (o `EN VIVO`), estado **Pausa / Reanudar**, `-10s`, `+10s`, `Vol -`, **Mute / % de volumen**, `Vol +`, `Pantalla` (fullscreen) y `Cerrar`.
-  - Liveness nativo (`OpenProcess` + `WaitForSingleObject(0)`, ~5 µs; sin spawnear `tasklist.exe` ni `taskkill.exe`). Reintento automático temprano ante 403 pasajeros.
 
 ## Requisitos
 

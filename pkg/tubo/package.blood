@@ -8,7 +8,7 @@ Package {
         symbols: ["tb_win_*"]
         windows: Link {
             c_sources: ["win_tubo.c"]
-            libs: ["winhttp", "kernel32", "user32"]
+            libs: ["winhttp", "kernel32", "user32", "gdi32"]
         }
     } }
 }

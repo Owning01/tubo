@@ -19,6 +19,11 @@ pub shareable extern service WinTubo {
     fn tb_win_thumb_ready_seq() -> u64 = "tb_win_thumb_ready_seq";
     fn tb_win_thumb_inflight() -> i32 = "tb_win_thumb_inflight";
     fn tb_win_thumb_prune(dir: [u8], max_files: u32) = "tb_win_thumb_prune";
+    fn tb_win_init_window() -> i32 = "tb_win_init_window";
+    fn tb_win_video_ensure() -> u64 = "tb_win_video_ensure";
+    fn tb_win_logical_size(mut out: [f32]) -> i32 = "tb_win_logical_size";
+    fn tb_win_video_set_rect(visible: i32, x: f32, y: f32, w: f32, h: f32, win_w: f32, win_h: f32) = "tb_win_video_set_rect";
+    fn tb_win_set_fullscreen(on: i32) = "tb_win_set_fullscreen";
 }
 
 /// Estado en vivo reportado por mpv via IPC en segundo plano.
@@ -123,4 +128,33 @@ pub fn thumb_inflight() -> i32 needs { WinTubo } {
 pub fn thumb_prune(dir: str, max_files: u32) needs { WinTubo } {
     let d = std.bytes.of_str(dir)
     WinTubo.tb_win_thumb_prune(d.view_of(), max_files)
+}
+
+pub fn init_window() -> bool needs { WinTubo } {
+    WinTubo.tb_win_init_window() != 0
+}
+
+pub fn video_ensure() -> u64 needs { WinTubo } {
+    WinTubo.tb_win_video_ensure()
+}
+
+pub fn logical_size() -> Option<(f32, f32)> needs { WinTubo } {
+    let buf = [0.0f32, 0.0f32]
+    let n = WinTubo.tb_win_logical_size(mut buf)
+    if n < 2 {
+        return .None
+    }
+    if buf[0] > 100.0 && buf[1] > 100.0 {
+        .Some((buf[0], buf[1]))
+    } else {
+        .None
+    }
+}
+
+pub fn video_set_rect(visible: bool, x: f32, y: f32, w: f32, h: f32, win_w: f32, win_h: f32) needs { WinTubo } {
+    WinTubo.tb_win_video_set_rect(if visible { 1 } else { 0 }, x, y, w, h, win_w, win_h)
+}
+
+pub fn set_fullscreen(on: bool) needs { WinTubo } {
+    WinTubo.tb_win_set_fullscreen(if on { 1 } else { 0 })
 }

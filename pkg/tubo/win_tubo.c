@@ -902,3 +902,256 @@ void tb_win_thumb_prune(const uint8_t *dir, uint64_t dlen, uint32_t max_files) {
     if (t) CloseHandle(t);
     else free(args);
 }
+
+/* ---------- Main window lookup, custom Tubo icon, video HWND & fullscreen ---------- */
+
+static HWND g_tb_main_hwnd = NULL;
+static HWND g_tb_video_hwnd = NULL;
+static int g_tb_icon_set = 0;
+static int g_tb_last_vis = -1;
+static int g_tb_last_x = -99999, g_tb_last_y = -99999, g_tb_last_w = -1, g_tb_last_h = -1;
+static int g_tb_fullscreen = 0;
+static LONG_PTR g_tb_saved_style = 0;
+static LONG_PTR g_tb_saved_exstyle = 0;
+static WINDOWPLACEMENT g_tb_saved_wp;
+static HBRUSH g_tb_black_brush = NULL;
+
+static BOOL CALLBACK tb_enum_main(HWND h, LPARAM lp) {
+    (void)lp;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(h, &pid);
+    if (pid != GetCurrentProcessId()) return TRUE;
+    wchar_t cls[64];
+    cls[0] = 0;
+    GetClassNameW(h, cls, 64);
+    if (wcscmp(cls, L"BloodUiWindowClass") == 0) {
+        g_tb_main_hwnd = h;
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static HWND tb_main_window(void) {
+    if (g_tb_main_hwnd && IsWindow(g_tb_main_hwnd)) return g_tb_main_hwnd;
+    g_tb_main_hwnd = NULL;
+    EnumWindows(tb_enum_main, 0);
+    return g_tb_main_hwnd;
+}
+
+static UINT tb_dpi_of(HWND h) {
+    typedef UINT (WINAPI *TbGetDpi)(HWND);
+    static TbGetDpi f = NULL;
+    static int tried = 0;
+    if (!tried) {
+        tried = 1;
+        f = (TbGetDpi)(void *)GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetDpiForWindow");
+    }
+    if (!f || !h) return 96u;
+    UINT d = f(h);
+    return d >= 48u ? d : 96u;
+}
+
+// Crisp YouTube-style rounded red pill (#ff0033) with centered white play triangle.
+static HICON tb_make_logo_icon(int size) {
+    BITMAPV5HEADER bi;
+    ZeroMemory(&bi, sizeof(bi));
+    bi.bV5Size = (DWORD)sizeof(BITMAPV5HEADER);
+    bi.bV5Width = size;
+    bi.bV5Height = -size;
+    bi.bV5Planes = 1;
+    bi.bV5BitCount = 32;
+    bi.bV5Compression = BI_BITFIELDS;
+    bi.bV5RedMask = 0x00FF0000u;
+    bi.bV5GreenMask = 0x0000FF00u;
+    bi.bV5BlueMask = 0x000000FFu;
+    bi.bV5AlphaMask = 0xFF000000u;
+    void *bits = NULL;
+    HDC dc = GetDC(NULL);
+    HBITMAP color = CreateDIBSection(dc, (BITMAPINFO *)&bi, DIB_RGB_COLORS, &bits, NULL, 0);
+    ReleaseDC(NULL, dc);
+    if (!color || !bits) return NULL;
+    uint8_t *px = (uint8_t *)bits;
+    float s = (float)size;
+    float cx = s * 0.5f;
+    float cy = s * 0.5f;
+    float hw = s * 0.46f;
+    float hh = s * 0.34f;
+    float rad = s * 0.16f;
+    // Play triangle vertices inside pill
+    float tx0 = cx - s * 0.13f;
+    float tx1 = cx + s * 0.18f;
+    float ty0 = cy - s * 0.17f;
+    float ty1 = cy + s * 0.17f;
+    for (int y = 0; y < size; y++) {
+        for (int x = 0; x < size; x++) {
+            float fx = (float)x + 0.5f;
+            float fy = (float)y + 0.5f;
+            float ax = (fx > cx ? fx - cx : cx - fx) - (hw - rad);
+            float ay = (fy > cy ? fy - cy : cy - fy) - (hh - rad);
+            float qx = ax > 0.0f ? ax : 0.0f;
+            float qy = ay > 0.0f ? ay : 0.0f;
+            float dist2 = qx * qx + qy * qy;
+            uint8_t *o = px + ((size_t)y * (size_t)size + (size_t)x) * 4u;
+            if (dist2 <= rad * rad) {
+                // Inside triangle test
+                int in_tri = 0;
+                if (fx >= tx0 && fx <= tx1) {
+                    float t = (fx - tx0) / (tx1 - tx0);
+                    float half = (ty1 - ty0) * 0.5f * (1.0f - t);
+                    if (fy >= cy - half && fy <= cy + half) in_tri = 1;
+                }
+                if (in_tri) {
+                    o[0] = 0xFFu; o[1] = 0xFFu; o[2] = 0xFFu; o[3] = 0xFFu;
+                } else {
+                    o[0] = 0x33u; o[1] = 0x00u; o[2] = 0xFFu; o[3] = 0xFFu;
+                }
+            } else {
+                o[0] = 0u; o[1] = 0u; o[2] = 0u; o[3] = 0u;
+            }
+        }
+    }
+    HBITMAP mask = CreateBitmap(size, size, 1, 1, NULL);
+    ICONINFO ii;
+    ZeroMemory(&ii, sizeof(ii));
+    ii.fIcon = TRUE;
+    ii.hbmMask = mask;
+    ii.hbmColor = color;
+    HICON ic = CreateIconIndirect(&ii);
+    DeleteObject(color);
+    if (mask) DeleteObject(mask);
+    return ic;
+}
+
+int32_t tb_win_init_window(void) {
+    HWND h = tb_main_window();
+    if (!h) return 0;
+    if (!g_tb_icon_set) {
+        g_tb_icon_set = 1;
+        HICON big = tb_make_logo_icon(32);
+        HICON sml = tb_make_logo_icon(16);
+        if (big) SendMessageW(h, WM_SETICON, ICON_BIG, (LPARAM)big);
+        if (sml) SendMessageW(h, WM_SETICON, ICON_SMALL, (LPARAM)sml);
+    }
+    return 1;
+}
+
+static LRESULT CALLBACK tb_video_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_NCHITTEST) {
+        return HTTRANSPARENT;
+    }
+    if (msg == WM_ERASEBKGND) {
+        RECT rc;
+        GetClientRect(hwnd, &rc);
+        if (!g_tb_black_brush) g_tb_black_brush = CreateSolidBrush(RGB(0, 0, 0));
+        FillRect((HDC)wp, &rc, g_tb_black_brush);
+        return 1;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+uint64_t tb_win_video_ensure(void) {
+    HWND main_h = tb_main_window();
+    if (!main_h) return 0uLL;
+    if (g_tb_video_hwnd && IsWindow(g_tb_video_hwnd)) {
+        return (uint64_t)(uintptr_t)g_tb_video_hwnd;
+    }
+    HINSTANCE hi = GetModuleHandleW(NULL);
+    WNDCLASSEXW wc;
+    ZeroMemory(&wc, sizeof(wc));
+    wc.cbSize = (UINT)sizeof(wc);
+    wc.lpfnWndProc = tb_video_wndproc;
+    wc.hInstance = hi;
+    wc.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH);
+    wc.lpszClassName = L"TuboVideoHostClass";
+    RegisterClassExW(&wc);
+    HWND vh = CreateWindowExW(
+        WS_EX_NOPARENTNOTIFY,
+        L"TuboVideoHostClass",
+        L"",
+        WS_CHILD | WS_CLIPSIBLINGS,
+        0, 0, 1, 1,
+        main_h,
+        NULL,
+        hi,
+        NULL);
+    if (!vh) return 0uLL;
+    g_tb_video_hwnd = vh;
+    g_tb_last_vis = -1;
+    return (uint64_t)(uintptr_t)vh;
+}
+
+// Logical client size of main window in points (96 dpi units).
+int32_t tb_win_logical_size(float *out, uint64_t cap) {
+    if (!out || cap < 2u) return 0;
+    HWND h = tb_main_window();
+    if (!h) return 0;
+    RECT cr;
+    if (!GetClientRect(h, &cr)) return 0;
+    UINT dpi = tb_dpi_of(h);
+    double k = 96.0 / (double)dpi;
+    out[0] = (float)((double)(cr.right - cr.left) * k);
+    out[1] = (float)((double)(cr.bottom - cr.top) * k);
+    return 2;
+}
+
+void tb_win_video_set_rect(int32_t visible, float x_pt, float y_pt, float w_pt, float h_pt, float win_w_pt, float win_h_pt) {
+    (void)win_w_pt;
+    (void)win_h_pt;
+    if (!g_tb_video_hwnd || !IsWindow(g_tb_video_hwnd)) return;
+    HWND main_h = tb_main_window();
+    if (!main_h) return;
+    if (!visible) {
+        if (g_tb_last_vis != 0) {
+            ShowWindow(g_tb_video_hwnd, SW_HIDE);
+            g_tb_last_vis = 0;
+        }
+        return;
+    }
+    UINT dpi = tb_dpi_of(main_h);
+    double scale = (double)dpi / 96.0;
+    int px = (int)((double)x_pt * scale + 0.5);
+    int py = (int)((double)y_pt * scale + 0.5);
+    int pw = (int)((double)w_pt * scale + 0.5);
+    int ph = (int)((double)h_pt * scale + 0.5);
+    if (pw < 1) pw = 1;
+    if (ph < 1) ph = 1;
+    if (g_tb_last_vis == 1 && px == g_tb_last_x && py == g_tb_last_y && pw == g_tb_last_w && ph == g_tb_last_h) {
+        return;
+    }
+    g_tb_last_vis = 1;
+    g_tb_last_x = px;
+    g_tb_last_y = py;
+    g_tb_last_w = pw;
+    g_tb_last_h = ph;
+    SetWindowPos(g_tb_video_hwnd, HWND_BOTTOM, px, py, pw, ph, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+}
+
+void tb_win_set_fullscreen(int32_t on) {
+    HWND h = tb_main_window();
+    if (!h) return;
+    if (on && !g_tb_fullscreen) {
+        g_tb_saved_wp.length = (UINT)sizeof(WINDOWPLACEMENT);
+        GetWindowPlacement(h, &g_tb_saved_wp);
+        g_tb_saved_style = GetWindowLongPtrW(h, GWL_STYLE);
+        g_tb_saved_exstyle = GetWindowLongPtrW(h, GWL_EXSTYLE);
+        HMONITOR mon = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO mi;
+        mi.cbSize = (DWORD)sizeof(mi);
+        if (GetMonitorInfoW(mon, &mi)) {
+            SetWindowLongPtrW(h, GWL_STYLE, g_tb_saved_style & ~(LONG_PTR)WS_OVERLAPPEDWINDOW);
+            SetWindowPos(
+                h, HWND_TOP,
+                mi.rcMonitor.left, mi.rcMonitor.top,
+                mi.rcMonitor.right - mi.rcMonitor.left,
+                mi.rcMonitor.bottom - mi.rcMonitor.top,
+                SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+            g_tb_fullscreen = 1;
+        }
+    } else if (!on && g_tb_fullscreen) {
+        SetWindowLongPtrW(h, GWL_STYLE, g_tb_saved_style);
+        SetWindowPlacement(h, &g_tb_saved_wp);
+        SetWindowPos(h, NULL, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+        g_tb_fullscreen = 0;
+    }
+}

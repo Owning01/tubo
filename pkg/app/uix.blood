@@ -46,6 +46,14 @@ pub fn rect_at<Msg>(mut v: ui.View<Msg>, key: str, x: f32, y: f32, w: f32, h: f3
     })
 }
 
+/// Canvas estatico en (x, y) de tamano (w, h) dentro de un stack.
+pub fn canvas_at<Msg>(mut v: ui.View<Msg>, key: str, x: f32, y: f32, w: f32, h: f32, paint: |mut ui.canvas.Ctx| -> ()) {
+    let pad = ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 }
+    v.col(key, ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, pad }, { mut v =>
+        v.canvas_static("c", ui.Size { w: w, h: h }, paint)
+    })
+}
+
 /// Texto de una linea que empieza en `x` y se centra verticalmente en `cy`.
 pub fn text_left_center<Msg>(mut v: ui.View<Msg>, key: str, x: f32, cy: f32, w: f32, text: str, size: f32, face: u8, color: ui.Color) {
     let st = v.style(ui.Style.plain().with_color(color).with_font(ui.Font.aligned(size, face, .Left)))
