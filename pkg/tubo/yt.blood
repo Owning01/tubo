@@ -320,7 +320,7 @@ pub fn cmd_fullscreen() -> str { "{\"command\":[\"cycle\",\"fullscreen\"]}" }
 pub fn cmd_quit() -> str { "{\"command\":[\"quit\"]}" }
 
 /// Cambia el video en el mpv ya abierto via IPC sin matar/relanzar el proceso.
-pub fn switch_video(pipe: str, url: str, title: str, fmt: str) -> bool needs { std.sys.Fs, tubo.win.WinTubo } {
+pub fn switch_video(pipe: str, url: str, title: str, fmt: str, start_secs: i64) -> bool needs { std.sys.Fs, tubo.win.WinTubo } {
     if pipe.len() == 0 {
         return false
     }
@@ -329,6 +329,11 @@ pub fn switch_video(pipe: str, url: str, title: str, fmt: str) -> bool needs { s
     let eu = tubo.core.json_escape(url)
     let _ = ipc_send(pipe.clone(), "{\"command\":[\"set_property\",\"ytdl-format\",\"$ef\"]}")
     let _ = ipc_send(pipe.clone(), "{\"command\":[\"set_property\",\"force-media-title\",\"$et\"]}")
+    if start_secs > 5i64 {
+        let _ = ipc_send(pipe.clone(), "{\"command\":[\"set_property\",\"start\",\"$start_secs\"]}")
+    } else {
+        let _ = ipc_send(pipe.clone(), "{\"command\":[\"set_property\",\"start\",\"none\"]}")
+    }
     let _ = ipc_send(pipe.clone(), "{\"command\":[\"set_property\",\"pause\",false]}")
     ipc_send(pipe, "{\"command\":[\"loadfile\",\"$eu\",\"replace\"]}")
 }
@@ -346,7 +351,7 @@ pub fn process_alive(pid: u32) -> bool needs { std.sys.Process, tubo.win.WinTubo
 }
 
 /// Lanza mpv embebido en `wid` (una sola ventana) o sin ventana en modo Audio.
-pub fn play(mpv: str, ytdlp: str, ffmpeg: str, url: str, title: str, pipe: str, quality: tubo.core.Quality, wid: u64) -> Result<u32, str> needs { std.sys.Process, std.sys.Env } {
+pub fn play(mpv: str, ytdlp: str, ffmpeg: str, url: str, title: str, pipe: str, quality: tubo.core.Quality, wid: u64, start_secs: i64) -> Result<u32, str> needs { std.sys.Process, std.sys.Env } {
     if mpv.len() == 0 {
         return .Err("No se encontró mpv.exe (TUBO_MPV o bin/mpv/mpv.exe)")
     }
@@ -394,6 +399,9 @@ pub fn play(mpv: str, ytdlp: str, ffmpeg: str, url: str, title: str, pipe: str, 
     }
     if title.len() > 0 {
         std.sys.arg(mut cmd, "--force-media-title=$title")
+    }
+    if start_secs > 5i64 {
+        std.sys.arg(mut cmd, "--start=$start_secs")
     }
     std.sys.arg(mut cmd, "--ytdl-format=$fmt")
     if ytdlp.len() > 0 {

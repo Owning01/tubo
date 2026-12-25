@@ -15,6 +15,9 @@ pub enum Icon {
     Fullscreen
     ExitFullscreen
     Close
+    StarFilled
+    StarOutline
+    Refresh
 }
 
 priv const TAU: f32 = 6.2831855
@@ -139,6 +142,66 @@ pub fn paint(mut c: ui.canvas.Ctx, size: f32, icon: Icon, color: ui.Color, weigh
             let o = 0.44 * s
             ln(mut c, cx - o, cy - o, cx + o, cy + o, ink)
             ln(mut c, cx + o, cy - o, cx - o, cy + o, ink)
+        }
+        .StarFilled => {
+            let r_out = 0.72 * s
+            let r_in = 0.31 * s
+            let p0 = ui.canvas.Pt.new(cx, cy - r_out)
+            let q0 = ui.canvas.Pt.new(cx + r_in * 0.5878, cy - r_in * 0.8090)
+            let p1 = ui.canvas.Pt.new(cx + r_out * 0.9511, cy - r_out * 0.3090)
+            let q1 = ui.canvas.Pt.new(cx + r_in * 0.9511, cy + r_in * 0.3090)
+            let p2 = ui.canvas.Pt.new(cx + r_out * 0.5878, cy + r_out * 0.8090)
+            let q2 = ui.canvas.Pt.new(cx, cy + r_in)
+            let p3 = ui.canvas.Pt.new(cx - r_out * 0.5878, cy + r_out * 0.8090)
+            let q3 = ui.canvas.Pt.new(cx - r_in * 0.9511, cy + r_in * 0.3090)
+            let p4 = ui.canvas.Pt.new(cx - r_out * 0.9511, cy - r_out * 0.3090)
+            let q4 = ui.canvas.Pt.new(cx - r_in * 0.5878, cy - r_in * 0.8090)
+            let mid = ui.canvas.Pt.new(cx, cy)
+            c.tri_solid(mid, p0, q0, color, 0u32)
+            c.tri_solid(mid, q0, p1, color, 0u32)
+            c.tri_solid(mid, p1, q1, color, 0u32)
+            c.tri_solid(mid, q1, p2, color, 0u32)
+            c.tri_solid(mid, p2, q2, color, 0u32)
+            c.tri_solid(mid, q2, p3, color, 0u32)
+            c.tri_solid(mid, p3, q3, color, 0u32)
+            c.tri_solid(mid, q3, p4, color, 0u32)
+            c.tri_solid(mid, p4, q4, color, 0u32)
+            c.tri_solid(mid, q4, p0, color, 0u32)
+        }
+        .StarOutline => {
+            let r_out = 0.72 * s
+            let r_in = 0.32 * s
+            let x0 = cx; let y0 = cy - r_out
+            let x1 = cx + r_in * 0.5878; let y1 = cy - r_in * 0.8090
+            let x2 = cx + r_out * 0.9511; let y2 = cy - r_out * 0.3090
+            let x3 = cx + r_in * 0.9511; let y3 = cy + r_in * 0.3090
+            let x4 = cx + r_out * 0.5878; let y4 = cy + r_out * 0.8090
+            let x5 = cx; let y5 = cy + r_in
+            let x6 = cx - r_out * 0.5878; let y6 = cy + r_out * 0.8090
+            let x7 = cx - r_in * 0.9511; let y7 = cy + r_in * 0.3090
+            let x8 = cx - r_out * 0.9511; let y8 = cy - r_out * 0.3090
+            let x9 = cx - r_in * 0.5878; let y9 = cy - r_in * 0.8090
+            ln(mut c, x0, y0, x1, y1, ink)
+            ln(mut c, x1, y1, x2, y2, ink)
+            ln(mut c, x2, y2, x3, y3, ink)
+            ln(mut c, x3, y3, x4, y4, ink)
+            ln(mut c, x4, y4, x5, y5, ink)
+            ln(mut c, x5, y5, x6, y6, ink)
+            ln(mut c, x6, y6, x7, y7, ink)
+            ln(mut c, x7, y7, x8, y8, ink)
+            ln(mut c, x8, y8, x9, y9, ink)
+            ln(mut c, x9, y9, x0, y0, ink)
+        }
+        .Refresh => {
+            let r = 0.56 * s
+            c.arc(ui.canvas.Pt.new(cx, cy), r, -0.5, 4.35, ink)
+            c.tri_solid(
+                ui.canvas.Pt.new(cx + 0.54 * s, cy - 0.58 * s),
+                ui.canvas.Pt.new(cx + 0.54 * s, cy - 0.08 * s),
+                ui.canvas.Pt.new(cx + 0.14 * s, cy - 0.24 * s),
+                color,
+                0u32,
+            )
         }
     }
 }

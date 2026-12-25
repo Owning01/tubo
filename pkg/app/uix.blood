@@ -97,20 +97,42 @@ pub fn fit<Msg>(mut v: ui.View<Msg>, text: str, size: f32, face: u8, max_w: f32)
     while lo < hi {
         let mid = lo + (hi - lo + 1) / 2
         let cut = boundary_before(text, mid)
+        if cut <= lo {
+            let nxt = next_boundary(text, lo)
+            if nxt > hi {
+                break
+            }
+            cut = nxt
+        }
         let piece = text[0..cut]
         let w = v.measure_text(piece, font)
         if w <= max_w {
             lo = cut
         } else {
-            if cut == 0 {
-                hi = 0
-            } else {
-                hi = cut - 1
+            if cut == 0 || cut <= lo {
+                break
             }
+            hi = cut - 1
         }
     }
     let head = text[0..lo]
     "$head…"
+}
+
+priv fn next_boundary(text: str, at: u64) -> u64 {
+    let n = text.len()
+    if at >= n {
+        return n
+    }
+    let i = at + 1u64
+    while i < n {
+        let b = text.byte(i)
+        if (b & 0xC0u8) != 0x80u8 {
+            break
+        }
+        i += 1u64
+    }
+    i
 }
 
 priv fn boundary_before(text: str, at: u64) -> u64 {

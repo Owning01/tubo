@@ -35,3 +35,8 @@ pub fn pill_hover() -> ui.Color { ui.Color.srgb(0x3f, 0x3f, 0x3f, 1.0) }
 pub fn seek_track() -> ui.Color { ui.Color.srgb(0xff, 0xff, 0xff, 0.25) }
 pub fn avatar_bg() -> ui.Color { ui.Color.srgb(0x36, 0x36, 0x36, 1.0) }
 pub fn black() -> ui.Color { ui.Color.srgb(0x00, 0x00, 0x00, 1.0) }
+pub fn gold() -> ui.Color { ui.Color.srgb(0xf5, 0xb9, 0x42, 1.0) }
+pub fn chip_active_bg() -> ui.Color { ui.Color.srgb(0xf1, 0xf1, 0xf1, 1.0) }
+pub fn chip_active_text() -> ui.Color { ui.Color.srgb(0x0f, 0x0f, 0x0f, 1.0) }
+pub fn card_bg() -> ui.Color { ui.Color.srgb(0x18, 0x18, 0x18, 1.0) }
+pub fn card_hover() -> ui.Color { ui.Color.srgb(0x24, 0x24, 0x24, 1.0) }

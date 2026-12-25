@@ -456,6 +456,46 @@ static char *tb_innertube_search(const char *query, const char *cont, uint64_t *
     return resp;
 }
 
+static char *tb_innertube_next(const char *video_id, uint64_t *out_len) {
+    if (!video_id || !video_id[0]) return NULL;
+    HINTERNET ses = tb_http_session();
+    if (!ses) return NULL;
+    HINTERNET conn = WinHttpConnect(ses, L"www.youtube.com", INTERNET_DEFAULT_HTTPS_PORT, 0);
+    if (!conn) return NULL;
+    HINTERNET req = WinHttpOpenRequest(
+        conn, L"POST", L"/youtubei/v1/next?prettyPrint=false",
+        NULL, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
+    if (!req) { WinHttpCloseHandle(conn); return NULL; }
+    WinHttpSetTimeouts(req, 6000, 6000, 6000, 10000);
+
+    char *esc = tb_json_escape_c(video_id);
+    if (!esc) { WinHttpCloseHandle(req); WinHttpCloseHandle(conn); return NULL; }
+    size_t blen = strlen(esc) + 192u;
+    char *body = (char *)malloc(blen);
+    if (!body) { free(esc); WinHttpCloseHandle(req); WinHttpCloseHandle(conn); return NULL; }
+    snprintf(body, blen,
+             "{\"context\":{\"client\":{\"clientName\":\"WEB\",\"clientVersion\":\"2.20260101.00.00\",\"hl\":\"es\",\"gl\":\"AR\"}},\"videoId\":\"%s\"}",
+             esc);
+    free(esc);
+
+    const wchar_t *hdrs = L"Content-Type: application/json\r\nAccept-Encoding: gzip, deflate\r\n";
+    BOOL ok = WinHttpSendRequest(req, hdrs, (DWORD)-1L, body, (DWORD)strlen(body), (DWORD)strlen(body), 0);
+    free(body);
+    if (ok) ok = WinHttpReceiveResponse(req, NULL);
+    DWORD status = 0, ssz = sizeof(status);
+    if (ok) {
+        WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                            WINHTTP_HEADER_NAME_BY_INDEX, &status, &ssz, WINHTTP_NO_HEADER_INDEX);
+    }
+    char *resp = NULL;
+    if (ok && status == 200u) {
+        resp = tb_http_read_all(req, 6u * 1024u * 1024u, out_len);
+    }
+    WinHttpCloseHandle(req);
+    WinHttpCloseHandle(conn);
+    return resp;
+}
+
 static void tb_arg_quote_w(wchar_t *dst, size_t *pos, size_t cap, const wchar_t *arg) {
     if (*pos + 1u < cap) dst[(*pos)++] = L'"';
     size_t bs = 0;
@@ -674,9 +714,219 @@ uint64_t tb_win_search_copy(uint64_t gen, uint8_t *out, uint64_t cap) {
     return n;
 }
 
+/* ---------- Async YouTube InnerTube /next (Watch related + real title) ---------- */
+
+static SRWLOCK g_next_lock = SRWLOCK_INIT;
+static HANDLE g_next_ev = NULL;
+static volatile LONG g_next_started = 0;
+static volatile LONG64 g_next_gen = 0;
+static uint64_t g_next_req_gen = 0;
+static char *g_next_vid = NULL;
+static uint64_t g_next_res_gen = 0;
+static int32_t g_next_status = 0;
+static char *g_next_buf = NULL;
+static uint64_t g_next_len = 0;
+
+static DWORD WINAPI tb_next_thread(LPVOID param) {
+    (void)param;
+    uint64_t last_seen = 0;
+    for (;;) {
+        AcquireSRWLockExclusive(&g_next_lock);
+        uint64_t gen = g_next_req_gen;
+        if (gen == 0u || gen == last_seen) {
+            ReleaseSRWLockExclusive(&g_next_lock);
+            WaitForSingleObject(g_next_ev, 250u);
+            continue;
+        }
+        last_seen = gen;
+        char *vid = g_next_vid ? _strdup(g_next_vid) : NULL;
+        ReleaseSRWLockExclusive(&g_next_lock);
+
+        uint64_t rlen = 0;
+        char *json = vid ? tb_innertube_next(vid, &rlen) : NULL;
+        int32_t st = (json && rlen > 16u) ? 1 : 2;
+        if (st != 1 && json) { free(json); json = NULL; rlen = 0; }
+        free(vid);
+
+        AcquireSRWLockExclusive(&g_next_lock);
+        if ((uint64_t)InterlockedCompareExchange64(&g_next_gen, 0, 0) == gen) {
+            free(g_next_buf);
+            g_next_buf = json;
+            g_next_len = rlen;
+            g_next_res_gen = gen;
+            g_next_status = st;
+        } else {
+            free(json);
+        }
+        ReleaseSRWLockExclusive(&g_next_lock);
+    }
+    return 0;
+}
+
+uint64_t tb_win_next_start(const uint8_t *vid, uint64_t vlen) {
+    if (!g_next_ev) g_next_ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+    uint64_t gen = (uint64_t)InterlockedIncrement64(&g_next_gen);
+
+    AcquireSRWLockExclusive(&g_next_lock);
+    free(g_next_vid); g_next_vid = tb_dup_bytes(vid, vlen);
+    g_next_req_gen = gen;
+    g_next_status = 0;
+    ReleaseSRWLockExclusive(&g_next_lock);
+
+    if (InterlockedCompareExchange(&g_next_started, 1, 0) == 0) {
+        HANDLE t = CreateThread(NULL, 0, tb_next_thread, NULL, 0, NULL);
+        if (t) CloseHandle(t);
+    }
+    SetEvent(g_next_ev);
+    return gen;
+}
+
+int32_t tb_win_next_poll(uint64_t gen) {
+    uint64_t cur = (uint64_t)InterlockedCompareExchange64(&g_next_gen, 0, 0);
+    if (cur != gen) return -1;
+    AcquireSRWLockShared(&g_next_lock);
+    int32_t st = (g_next_res_gen == gen) ? g_next_status : 0;
+    ReleaseSRWLockShared(&g_next_lock);
+    return st;
+}
+
+uint64_t tb_win_next_len(uint64_t gen) {
+    AcquireSRWLockShared(&g_next_lock);
+    uint64_t n = (g_next_res_gen == gen && g_next_buf) ? g_next_len : 0u;
+    ReleaseSRWLockShared(&g_next_lock);
+    return n;
+}
+
+uint64_t tb_win_next_copy(uint64_t gen, uint8_t *out, uint64_t cap) {
+    if (!out || cap == 0u) return 0u;
+    AcquireSRWLockShared(&g_next_lock);
+    uint64_t n = 0;
+    if (g_next_res_gen == gen && g_next_buf) {
+        n = g_next_len < cap ? g_next_len : cap;
+        memcpy(out, g_next_buf, (size_t)n);
+    }
+    ReleaseSRWLockShared(&g_next_lock);
+    return n;
+}
+
+/* ---------- Async YouTube suggestions feed (mode 0 = /next, mode 1 = /search) ---------- */
+
+static SRWLOCK g_sug_lock = SRWLOCK_INIT;
+static HANDLE g_sug_ev = NULL;
+static volatile LONG g_sug_started = 0;
+static volatile LONG64 g_sug_gen = 0;
+static uint64_t g_sug_req_gen = 0;
+static int32_t g_sug_mode = 1;
+static char *g_sug_arg = NULL;
+static uint64_t g_sug_res_gen = 0;
+static int32_t g_sug_status = 0;
+static char *g_sug_buf = NULL;
+static uint64_t g_sug_len = 0;
+
+static DWORD WINAPI tb_sug_thread(LPVOID param) {
+    (void)param;
+    uint64_t last_seen = 0;
+    for (;;) {
+        AcquireSRWLockExclusive(&g_sug_lock);
+        uint64_t gen = g_sug_req_gen;
+        if (gen == 0u || gen == last_seen) {
+            ReleaseSRWLockExclusive(&g_sug_lock);
+            WaitForSingleObject(g_sug_ev, 250u);
+            continue;
+        }
+        last_seen = gen;
+        int32_t mode = g_sug_mode;
+        char *arg = g_sug_arg ? _strdup(g_sug_arg) : NULL;
+        ReleaseSRWLockExclusive(&g_sug_lock);
+
+        int32_t st = 2;
+        char *payload = NULL;
+        uint64_t plen = 0;
+        uint64_t rlen = 0;
+        char *json = NULL;
+        if (arg && arg[0]) {
+            if (mode == 0) {
+                json = tb_innertube_next(arg, &rlen);
+                if (json && rlen > 16u) {
+                    payload = tb_prefix_str("NEXT\n", json, rlen, &plen);
+                    st = payload ? 1 : 2;
+                }
+            } else {
+                json = tb_innertube_search(arg, "", &rlen);
+                if (json && strstr(json, "\"videoRenderer\"")) {
+                    payload = tb_prefix_str("SEARCH\n", json, rlen, &plen);
+                    st = payload ? 1 : 2;
+                }
+            }
+        }
+        if (json) free(json);
+        free(arg);
+
+        AcquireSRWLockExclusive(&g_sug_lock);
+        if ((uint64_t)InterlockedCompareExchange64(&g_sug_gen, 0, 0) == gen) {
+            free(g_sug_buf);
+            g_sug_buf = payload;
+            g_sug_len = plen;
+            g_sug_res_gen = gen;
+            g_sug_status = st;
+        } else {
+            free(payload);
+        }
+        ReleaseSRWLockExclusive(&g_sug_lock);
+    }
+    return 0;
+}
+
+uint64_t tb_win_suggest_start(int32_t mode, const uint8_t *arg, uint64_t alen) {
+    if (!g_sug_ev) g_sug_ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+    uint64_t gen = (uint64_t)InterlockedIncrement64(&g_sug_gen);
+
+    AcquireSRWLockExclusive(&g_sug_lock);
+    g_sug_mode = mode;
+    free(g_sug_arg); g_sug_arg = tb_dup_bytes(arg, alen);
+    g_sug_req_gen = gen;
+    g_sug_status = 0;
+    ReleaseSRWLockExclusive(&g_sug_lock);
+
+    if (InterlockedCompareExchange(&g_sug_started, 1, 0) == 0) {
+        HANDLE t = CreateThread(NULL, 0, tb_sug_thread, NULL, 0, NULL);
+        if (t) CloseHandle(t);
+    }
+    SetEvent(g_sug_ev);
+    return gen;
+}
+
+int32_t tb_win_suggest_poll(uint64_t gen) {
+    uint64_t cur = (uint64_t)InterlockedCompareExchange64(&g_sug_gen, 0, 0);
+    if (cur != gen) return -1;
+    AcquireSRWLockShared(&g_sug_lock);
+    int32_t st = (g_sug_res_gen == gen) ? g_sug_status : 0;
+    ReleaseSRWLockShared(&g_sug_lock);
+    return st;
+}
+
+uint64_t tb_win_suggest_len(uint64_t gen) {
+    AcquireSRWLockShared(&g_sug_lock);
+    uint64_t n = (g_sug_res_gen == gen && g_sug_buf) ? g_sug_len : 0u;
+    ReleaseSRWLockShared(&g_sug_lock);
+    return n;
+}
+
+uint64_t tb_win_suggest_copy(uint64_t gen, uint8_t *out, uint64_t cap) {
+    if (!out || cap == 0u) return 0u;
+    AcquireSRWLockShared(&g_sug_lock);
+    uint64_t n = 0;
+    if (g_sug_res_gen == gen && g_sug_buf) {
+        n = g_sug_len < cap ? g_sug_len : cap;
+        memcpy(out, g_sug_buf, (size_t)n);
+    }
+    ReleaseSRWLockShared(&g_sug_lock);
+    return n;
+}
+
 /* ---------- 4-worker WinHTTP thumbnail pool + atomic write + prune ---------- */
 
-#define TB_THUMB_CAP 64
+#define TB_THUMB_CAP 128
 #define TB_THUMB_WORKERS 4
 
 typedef struct {

@@ -13,7 +13,14 @@ Busca videos directo por YouTube InnerTube (con fallback a `yt-dlp`), baja minia
 - **Búsqueda asíncrona instantánea**: WinHTTP nativo con gzip/deflate + keep-alive contra YouTube InnerTube (`/youtubei/v1/search`) en hilo de fondo (sin congelar la UI). Fallback automático a `yt-dlp` oculto (`CREATE_NO_WINDOW`).
 - **Caché en memoria, paginación y URLs directas**: LRU de 16 búsquedas (0 ms), botón **"Cargar más resultados"**, y reproducción inmediata al pegar una URL de YouTube (`watch?v=`, `youtu.be/`, `shorts/`, `live/`, `embed/`, `m.`, `music.`).
 - **Miniaturas optimizadas**: pool de 4 workers WinHTTP keep-alive con escritura atómica (`.tmp -> .jpg`), decodificación priorizada por el viewport visible (`pkg/image`, 240×135) y poda automática en segundo plano (máx. 250 archivos en `%TEMP%\tubo-thumbs`).
-- **Historial persistente**: en `%LOCALAPPDATA%\tubo\history.json` (búsquedas recientes como pills clickeables y videos vistos recientemente en la pantalla inicial).
+- **Historial persistente, reanudación y Favoritos**:
+  - Guardado en `%LOCALAPPDATA%\tubo\history.json` (retrocompatible con versiones anteriores).
+  - **Vistos**: hasta **50 videos** con acceso rápido desde **Inicio** y la pestaña **`Vistos`**, barra roja de progreso sobre la miniatura, **reanudación automática** desde el segundo guardado (cada ~5 s; se limpia al pasar el 92 %), quitar individual (`×`) y `Limpiar historial`.
+  - **Favoritos**: estrella `★` / `☆` en modo **Watch**, tarjetas de **Inicio**, filas de búsqueda, **Vistos**, **Sugerencias** y sidebar **"A continuación"**, más pestaña dedicada **`Favoritos`** (hasta 200 videos).
+- **Sugerencias interesantes y relacionados reales**:
+  - Al reproducir cualquier video (incluida una URL pegada), consulta **`/youtubei/v1/next`** de forma asíncrona para resolver el **título, canal y vistas reales** (guardándolos en historial/favoritos) y poblar el panel lateral **"A continuación"** con videos relacionados reales (`lockupViewModel` + fallback `compactVideoRenderer`, con selector `Relacionados` / `Resultados`).
+  - **Inicio** carga automáticamente **"Sugerencias interesantes para vos"** (personalizadas vía `/next` a partir de tus favoritos/vistos o temas curados de respaldo, filtrando lo ya visto).
+  - Pestaña **`Sugerencias`** con 6 temas curados (`Para vos`, `Documentales`, `Ciencia y Tech`, `Música y Focus`, `Historia y Filosofía`, `Interesante hoy`), caché en memoria por tema y botón `↻` para rotar sugerencias.
 
 ## Requisitos
 
@@ -26,12 +33,12 @@ Busca videos directo por YouTube InnerTube (con fallback a `yt-dlp`), baja minia
 
 | Ruta | Qué es |
 | --- | --- |
-| `pkg/tubo/core.blood` | Modelos y lógica pura: `Video`, parser InnerTube + yt-dlp, `extract_video_id`, `clean_title` O(N), `Quality`, `History`, `format_time`, `json_escape`. |
-| `pkg/tubo/core_tests.blood` | 14 tests unitarios puros (corren en WSL). |
-| `pkg/tubo/win_tubo.c` / `win.blood` | Capa nativa Windows: WinHTTP InnerTube async + fallback yt-dlp, pool de 4 workers de miniaturas + prune, IPC bidireccional + poller de estado, `proc_alive`/`proc_kill`, portapapeles. |
-| `pkg/tubo/yt.blood` | Resolución de herramientas, historial JSON, comandos IPC, `switch_video`, `play`/`stop`. |
+| `pkg/tubo/core.blood` | Modelos y lógica pura: `Video`, parsers InnerTube `/search` y `/next` (`lockupViewModel` + `compactVideoRenderer`) + `yt-dlp`, `extract_video_id`, `clean_title` O(N), `normalize_spaces`/`first_char`/`json_escape` UTF-8 seguros, `SuggestTopic`, `filter_unwatched`, `Quality`, `History` (50 vistos + reanudación + 200 favoritos + decode legacy), `format_time`. |
+| `pkg/tubo/core_tests.blood` | 19 tests unitarios puros (corren en WSL). |
+| `pkg/tubo/win_tubo.c` / `win.blood` | Capa nativa Windows: canales WinHTTP async independientes para `/search`, `/next` (relacionados + metadata) y sugerencias, fallback `yt-dlp`, pool de 4 workers de miniaturas + prune, IPC bidireccional + poller de estado, `proc_alive`/`proc_kill`, portapapeles. |
+| `pkg/tubo/yt.blood` | Resolución de herramientas, historial JSON, comandos IPC, `switch_video`/`play` con `--start` para reanudación, `stop`. |
 | `pkg/tubo/thumbs.blood` | Decodificar y reescalar miniaturas con `pkg/image`. |
-| `pkg/app/main.blood` | UI nativa (`pkg/ui`), ventana redimensionable, barra en vivo, pantalla inicial con historial. |
+| `pkg/app/main.blood` | UI nativa (`pkg/ui`) con caché global de miniaturas por ID, tabs (`Inicio`, `Resultados`, `Vistos`, `Favoritos`, `Sugerencias`), Watch view con `Favorito` y sidebar `Relacionados`/`Resultados`. |
 | `scripts/build-win.cmd` | Compila `build\Tubo.exe` (`--release --opt s --lto thin`, GUI subsystem). |
 | `scripts/wsl.sh` | `check`/`test` en WSL (copia a `~/tubo`). |
 
@@ -51,4 +58,4 @@ wsl -d archlinux -- sh /mnt/g/Proyectos/_herramientas/tubo/scripts/wsl.sh test
 - CPU en reposo: **0 %** de 1 núcleo | RAM working set: **102,8 MB** (antes ~105 MB) | Handles: 436.
 - Búsqueda: antes `yt-dlp` síncrono **2.255 ms** bloqueando la UI; ahora InnerTube HTTPS en hilo de fondo (**~647 ms** warm sin gzip, menos con gzip/keep-alive, **0 ms** de bloqueo en UI, **0 ms** en caché).
 - Liveness de `mpv`: antes `tasklist.exe` cada 1 s; ahora `WaitForSingleObject(0)` (~5 µs).
-- Tests: **14/14 PASS** (antes 8/8).
+- Tests: **19/19 PASS**.

@@ -171,3 +171,124 @@ test "History agrega sin duplicados, limita y serializa" {
 test "json_escape escapa caracteres especiales" {
     assert json_escape("a\"b\\c\nd\te") == "a\\\"b\\\\c\\nd\\te"
 }
+
+test "History favoritos, progreso, reanudacion y borrado" {
+    let h = History.new()
+    let v1 = make_video("id111111111", "Video Uno", "Canal A", "10:00", "5000")
+    let v2 = make_video("id222222222", "Video Dos", "Canal B", "5:00", "1000")
+    h.add_video(v1)
+    assert h.recent[0].watch_count == 1u64
+    // Guardar progreso >= 10s
+    h.update_progress("id111111111", 125i64, 600i64)
+    assert h.resume_for("id111111111") == 125i64
+    assert h.recent[0].duration_secs == 600i64
+    // No pisar progreso con < 10s al reiniciar
+    h.update_progress("id111111111", 3i64, 600i64)
+    assert h.resume_for("id111111111") == 125i64
+    // Re-abrir preserva progreso y sube watch_count
+    h.add_video(make_video("id111111111", "YouTube (id111111111)", "", "", ""))
+    assert h.recent[0].watch_count == 2u64
+    assert h.recent[0].title == "Video Uno"
+    assert h.resume_for("id111111111") == 125i64
+    // Marcar terminado (>92%) limpia resume_secs
+    h.update_progress("id111111111", 560i64, 600i64)
+    assert h.resume_for("id111111111") == 0i64
+    // Ignorar live (dur <= 0)
+    h.update_progress("id111111111", 50i64, 0i64)
+    assert h.resume_for("id111111111") == 0i64
+    // Favoritos toggle
+    assert !h.is_favorite("id111111111")
+    assert h.toggle_favorite(v1)
+    assert h.toggle_favorite(v2)
+    assert h.favorites.len() == 2u64
+    assert h.favorites[0].id == "id222222222"
+    assert h.is_favorite("id111111111")
+    assert !h.toggle_favorite(v1)
+    assert h.favorites.len() == 1u64
+    assert !h.is_favorite("id111111111")
+    // Actualizar metadata real sobre placeholder
+    let v3 = make_video("id333333333", "YouTube (id333333333)", "", "", "")
+    h.add_video(v3)
+    h.update_video_meta("id333333333", "Titulo Real", "Canal Real", "4:12", "12345")
+    assert h.recent[0].title == "Titulo Real"
+    assert h.recent[0].channel == "Canal Real"
+    // Remove y clear
+    h.remove_recent("id333333333")
+    assert h.recent.len() == 1u64
+    h.clear_recent()
+    assert h.recent.len() == 0u64
+}
+
+test "History decode es retrocompatible con JSON antiguo" {
+    let old_json = "{\"quality\":\"720p\",\"queries\":[\"jazz\"],\"recent\":[{\"id\":\"dQw4w9WgXcQ\",\"title\":\"Never\",\"channel\":\"Rick\",\"duration\":\"3:33\",\"views\":\"1000\"}]}"
+    let h = History.decode(old_json)
+    assert h.quality == "720p"
+    assert h.queries.len() == 1u64
+    assert h.recent.len() == 1u64
+    assert h.recent[0].id == "dQw4w9WgXcQ"
+    assert h.recent[0].resume_secs == 0i64
+    assert h.recent[0].watch_count == 1u64
+    assert h.favorites.len() == 0u64
+}
+
+test "parse_innertube_next soporta lockupViewModel, compactVideoRenderer y omite mixes" {
+    let sample = """
+    {"contents":{"twoColumnWatchNextResults":{
+      "results":{"results":{"contents":[
+        {"videoPrimaryInfoRenderer":{"title":{"runs":[{"text":"Video Principal 🎧"}]},"viewCount":{"videoViewCountRenderer":{"viewCount":{"simpleText":"1.849.874.682 visualizaciones"}}}}},
+        {"videoSecondaryInfoRenderer":{"owner":{"videoOwnerRenderer":{"title":{"runs":[{"text":"Rick Astley"}]}}}}}
+      ]}},
+      "secondaryResults":{"secondaryResults":{"results":[
+        {"lockupViewModel":{"contentId":"RDdjV11Xbc914","metadata":{"lockupMetadataViewModel":{"title":{"content":"Mix que debe ignorarse"}}}}},
+        {"lockupViewModel":{"contentId":"abcDEF12345","metadata":{"lockupMetadataViewModel":{"title":{"content":"Disco Lounge ✧"},"metadata":{"contentMetadataViewModel":{"metadataRows":[{"metadataParts":[{"text":{"content":"Funky Lounge"}}]},{"metadataParts":[{"text":{"content":"916\\u00A0K"}}]}]}}}},"contentImage":{"thumbnailViewModel":{"overlays":[{"thumbnailBottomOverlayViewModel":{"badges":[{"thumbnailBadgeViewModel":{"text":"36:38"}}]}}]}}}},
+        {"compactVideoRenderer":{"videoId":"xyz78901234","title":{"simpleText":"Clasico Compact"},"shortBylineText":{"runs":[{"text":"Canal Classic"}]},"lengthText":{"simpleText":"4:20"},"shortViewCountText":{"simpleText":"1,2 M vistas"}}}
+      ]}}
+    }}}
+    """
+    let page = parse_innertube_next(sample)
+    assert page.title == "Video Principal"
+    assert page.channel == "Rick Astley"
+    assert page.views == "1849874682"
+    assert page.related.len() == 2u64
+    assert page.related[0].id == "abcDEF12345"
+    assert page.related[0].title == "Disco Lounge"
+    assert page.related[0].channel == "Funky Lounge"
+    assert page.related[0].duration == "36:38"
+    assert page.related[0].meta == "Funky Lounge · 36:38 · 916 K vistas"
+    assert page.related[1].id == "xyz78901234"
+    assert page.related[1].duration == "4:20"
+    let bad = parse_innertube_next("not-json")
+    assert bad.title == ""
+    assert bad.related.len() == 0u64
+}
+
+test "SuggestTopic y filter_unwatched" {
+    let all = SuggestTopic.all()
+    assert all.len() == 6u64
+    assert SuggestTopic.label(.ForYou) == "Para vos"
+    let q0 = SuggestTopic.query(.Docs, 0u64)
+    let q1 = SuggestTopic.query(.Docs, 1u64)
+    assert q0.len() > 0u64
+    assert q0 != q1
+    let h = History.new()
+    h.add_video(make_video("seen1111111", "Visto", "C", "1:00", ""))
+    let vids: Vec<Video> = [
+        make_video("seen1111111", "Visto", "C", "1:00", ""),
+        make_video("play2222222", "Play", "C", "1:00", ""),
+        make_video("new33333333", "N3", "C", "1:00", ""),
+        make_video("new44444444", "N4", "C", "1:00", ""),
+        make_video("new55555555", "N5", "C", "1:00", ""),
+        make_video("new66666666", "N6", "C", "1:00", "")
+    ]
+    let f = filter_unwatched(vids, h, "play2222222")
+    assert f.len() == 4u64
+    assert f[0].id == "new33333333"
+}
+
+test "helpers UTF-8 no hacen trap con caracteres multibyte" {
+    assert normalize_spaces("Música\u{00A0}y año") == "Música y año"
+    assert json_escape("Canción \"ñ\"") == "Canción \\\"ñ\\\""
+    assert first_char("Álvaro") == "Á"
+    assert first_char("Tubo") == "T"
+    assert first_char("") == ""
+}
