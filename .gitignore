@@ -1,0 +1,10 @@
+.blood/
+build/
+bin/
+*.exe
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+out/

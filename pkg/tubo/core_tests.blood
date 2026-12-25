@@ -1,0 +1,64 @@
+namespace tubo.core
+
+test "parsea una linea completa de yt-dlp" {
+    let .Some(v) = parse_line("dQw4w9WgXcQ\t3:33\t1234567\tRick Astley\tNever Gonna Give You Up") else { assert false; return }
+    assert v.id == "dQw4w9WgXcQ"
+    assert v.duration == "3:33"
+    assert v.views == "1234567"
+    assert v.channel == "Rick Astley"
+    assert v.title == "Never Gonna Give You Up"
+}
+
+test "el titulo se lleva los tabuladores que sobren" {
+    let .Some(v) = parse_line("abc12345678\tNA\tNA\tCanal\tUno\tDos\tTres") else { assert false; return }
+    assert v.title == "Uno\tDos\tTres"
+    assert is_live(v.duration)
+}
+
+test "rechaza lineas incompletas o vacias" {
+    assert parse_line("") is .None
+    assert parse_line("solo-dos\tcampos") is .None
+    assert parse_line("a\tb\tc\td") is .None
+}
+
+test "parse_results saltea lineas vacias y basura" {
+    let out = "id1\t1:00\t100\tCanal A\tTitulo A\n\nbasura\nid2\t2:00\t200\tCanal B\tTitulo B\n"
+    let vids = parse_results(out)
+    assert vids.len() == 2
+    assert vids[0].id == "id1"
+    assert vids[1].title == "Titulo B"
+}
+
+test "compact_count y format_views" {
+    assert compact_count(7) == "7"
+    assert compact_count(1234) == "1,2 K"
+    assert compact_count(1_234_567) == "1,2 M"
+    assert compact_count(2_500_000_000) == "2,5 mil M"
+    assert format_views("NA") == ""
+    assert format_views("abc") == ""
+    assert format_views("982000") == "982,0 K"
+}
+
+test "format_meta arma canal, duracion y vistas" {
+    let m = format_meta("Canal", "3:33", "1234567")
+    assert m == "Canal · 3:33 · 1,2 M vistas"
+    let live = format_meta("Radio", "NA", "NA")
+    assert live == "Radio · EN VIVO"
+    let only = format_meta("", "1:00", "")
+    assert only == "1:00"
+}
+
+test "clean_title saca emojis y colapsa espacios" {
+    assert clean_title("Hola 🎧 mundo") == "Hola mundo"
+    assert clean_title("  ✧ Lofi  Radio ✧ ") == "Lofi Radio"
+    assert clean_title("Sin emojis: canción ñ") == "Sin emojis: canción ñ"
+}
+
+test "watch_url y search_args" {
+    assert watch_url("abc") == "https://www.youtube.com/watch?v=abc"
+    let args = search_args("  lofi hip hop  ", "tubo-search.txt")
+    assert args[0] == "ytsearch20:lofi hip hop"
+    assert args.contains("--print-to-file")
+    assert args.contains("--flat-playlist")
+    assert args[args.len() - 1u64] == "tubo-search.txt"
+}

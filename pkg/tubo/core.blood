@@ -1,0 +1,206 @@
+namespace tubo.core
+
+// Logica pura de Tubo: lo que imprime yt-dlp, los modelos y el formato.
+// No tiene efectos: se prueba entera con `blood test` en WSL.
+
+/// Un resultado de busqueda de YouTube tal como lo entrega yt-dlp.
+pub struct Video {
+    pub id: str
+    pub title: str
+    pub channel: str
+    pub duration: str
+    pub views: str
+}
+
+/// Plantilla de --print. El titulo va ultimo porque es el unico campo que
+/// podria contener tabuladores.
+pub const PRINT_TEMPLATE: str = "%(id)s\t%(duration_string)s\t%(view_count)s\t%(channel)s\t%(title)s"
+
+pub const MAX_RESULTS: u64 = 20
+
+pub fn watch_url(id: str) -> str {
+    "https://www.youtube.com/watch?v=$id"
+}
+
+pub fn is_live(duration: str) -> bool {
+    let d = std.text.trim(duration)
+    d == "NA" || d.is_empty()
+}
+
+/// Argumentos de yt-dlp para buscar `query` sin descargar nada. El resultado
+/// se escribe en `out_file` con --print-to-file: por stdout Windows lo entrega
+/// en la codificacion local y rompe los acentos.
+pub fn search_args(query: str, out_file: str) -> Vec<str> {
+    let q = std.text.trim(query)
+    let a: Vec<str> = []
+    a.push("ytsearch${MAX_RESULTS}:$q")
+    a.push("--flat-playlist")
+    a.push("--ignore-errors")
+    a.push("--no-warnings")
+    a.push("--no-update")
+    a.push("--socket-timeout")
+    a.push("15")
+    a.push("--print-to-file")
+    a.push(PRINT_TEMPLATE.clone())
+    a.push(out_file.clone())
+    a
+}
+
+/// Parsea una linea "id \t duracion \t vistas \t canal \t titulo".
+pub fn parse_line(line: str) -> Option<Video> {
+    let t = std.text.trim(line)
+    if t.len() == 0 {
+        return .None
+    }
+    let i1: u64 = try { t.find("\t")? } catch { std.NotFound { .. } => return .None }
+    let after1 = i1 + 1u64
+    let i2: u64 = try { t.find_from("\t", after1)? } catch { std.NotFound { .. } => return .None }
+    let after2 = i2 + 1u64
+    let i3: u64 = try { t.find_from("\t", after2)? } catch { std.NotFound { .. } => return .None }
+    let after3 = i3 + 1u64
+    let i4: u64 = try { t.find_from("\t", after3)? } catch { std.NotFound { .. } => return .None }
+    let id = t[0..i1].clone()
+    if id.len() == 0 {
+        return .None
+    }
+    let duration = t[after1..i2].clone()
+    let views = t[after2..i3].clone()
+    let channel = t[after3..i4].clone()
+    let raw_title = t[(i4 + 1u64)..t.len()].clone()
+    if raw_title.len() == 0 {
+        return .None
+    }
+    let cleaned = clean_title(raw_title.clone())
+    let title = if cleaned.len() > 0 { cleaned } else { raw_title }
+    .Some(Video { id: id, title: title, channel: channel, duration: duration, views: views })
+}
+
+/// Codigo del caracter UTF-8 que empieza en `i` (len = 1..4).
+priv fn utf8_cp(s: str, i: u64, len: u64) -> u32 {
+    let b = s.byte(i)
+    if len == 1u64 {
+        return b.to_u32()
+    }
+    if len == 2u64 {
+        let b1 = s.byte(i + 1u64) & 0x3Fu8
+        return ((b & 0x1Fu8).to_u32() << 6) | b1.to_u32()
+    }
+    if len == 3u64 {
+        let b1 = s.byte(i + 1u64) & 0x3Fu8
+        let b2 = s.byte(i + 2u64) & 0x3Fu8
+        return ((b & 0x0Fu8).to_u32() << 12) | (b1.to_u32() << 6) | b2.to_u32()
+    }
+    let b1 = s.byte(i + 1u64) & 0x3Fu8
+    let b2 = s.byte(i + 2u64) & 0x3Fu8
+    let b3 = s.byte(i + 3u64) & 0x3Fu8
+    ((b & 0x07u8).to_u32() << 18) | (b1.to_u32() << 12) | (b2.to_u32() << 6) | b3.to_u32()
+}
+
+/// La fuente de la interfaz no trae emojis (salen como cuadraditos): se quitan.
+priv fn keep_cp(cp: u32) -> bool {
+    if cp >= 0x10000u32 { return false }
+    if cp >= 0x2600u32 && cp <= 0x27BFu32 { return false }
+    if cp >= 0x2B00u32 && cp <= 0x2BFFu32 { return false }
+    if cp >= 0x2300u32 && cp <= 0x23FFu32 { return false }
+    if cp >= 0x25A0u32 && cp <= 0x25FFu32 { return false }
+    if cp == 0xFE0Fu32 || cp == 0x200Du32 || cp == 0x20E3u32 || cp == 0xFFFDu32 { return false }
+    true
+}
+
+/// Saca emojis y simbolos sin glifo del titulo y colapsa los espacios que quedan.
+pub fn clean_title(s: str) -> str {
+    let out = ""
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        let len: u64 = if b < 0x80u8 { 1u64 } else if b < 0xE0u8 { 2u64 } else if b < 0xF0u8 { 3u64 } else { 4u64 }
+        if i + len > n {
+            break
+        }
+        let cp = utf8_cp(s, i, len)
+        if keep_cp(cp) {
+            out.push(s[i..(i + len)])
+        }
+        i += len
+    }
+    loop {
+        let before = out.len()
+        out = out.replace("  ", " ")
+        if out.len() == before {
+            break
+        }
+    }
+    std.text.trim(out).clone()
+}
+
+/// Parsea toda la salida de yt-dlp (una linea por video).
+pub fn parse_results(out: str) -> Vec<Video> {
+    let vids: Vec<Video> = []
+    for line in out.lines() {
+        match parse_line(line) {
+            .Some(v) => vids.push(v)
+            .None => ()
+        }
+    }
+    vids
+}
+
+/// Cuenta compacta: 4321 -> "4,3 K", 1234567 -> "1,2 M".
+pub fn compact_count(n: u64) -> str {
+    if n >= 1_000_000_000u64 {
+        let whole = n / 1_000_000_000u64
+        let dec = (n % 1_000_000_000u64) / 100_000_000u64
+        "${whole},${dec} mil M"
+    } else if n >= 1_000_000u64 {
+        let whole = n / 1_000_000u64
+        let dec = (n % 1_000_000u64) / 100_000u64
+        "${whole},${dec} M"
+    } else if n >= 1_000u64 {
+        let whole = n / 1_000u64
+        let dec = (n % 1_000u64) / 100u64
+        "${whole},${dec} K"
+    } else {
+        let s = ""
+        std.text.push_u64(mut s, n)
+        s
+    }
+}
+
+/// El campo views de yt-dlp ("1234567" o "NA") como texto legible.
+pub fn format_views(raw: str) -> str {
+    let r = std.text.trim(raw)
+    if r == "NA" || r.is_empty() {
+        return ""
+    }
+    let n = try { std.num.parse_u64(r)? } catch { std.Malformed { .. } => return "", std.Overflow { .. } => return "" }
+    compact_count(n)
+}
+
+/// Linea secundaria de cada resultado: canal · duracion · vistas.
+pub fn format_meta(channel: str, duration: str, views: str) -> str {
+    let out = ""
+    if channel.len() > 0 {
+        out.push(channel.clone())
+    }
+    if is_live(duration) {
+        if out.len() > 0 {
+            out.push(" · ")
+        }
+        out.push("EN VIVO")
+    } else if duration.len() > 0 {
+        if out.len() > 0 {
+            out.push(" · ")
+        }
+        out.push(duration.clone())
+    }
+    let v = format_views(views)
+    if v.len() > 0 {
+        if out.len() > 0 {
+            out.push(" · ")
+        }
+        out.push(v)
+        out.push(" vistas")
+    }
+    out
+}

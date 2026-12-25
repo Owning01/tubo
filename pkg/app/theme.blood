@@ -1,0 +1,23 @@
+namespace tubo.app.theme
+
+// Paleta oscura neutra con acento rojo.
+
+pub fn page() -> ui.Color { ui.Color.srgb(0x0f, 0x0f, 0x0f, 1.0) }
+pub fn hover() -> ui.Color { ui.Color.srgb(0x2a, 0x2a, 0x2a, 1.0) }
+pub fn selected() -> ui.Color { ui.Color.srgb(0x33, 0x33, 0x33, 1.0) }
+pub fn text() -> ui.Color { ui.Color.srgb(0xf1, 0xf1, 0xf1, 1.0) }
+pub fn text2() -> ui.Color { ui.Color.srgb(0xc4, 0xc4, 0xc4, 1.0) }
+pub fn muted() -> ui.Color { ui.Color.srgb(0x8a, 0x8a, 0x8a, 1.0) }
+pub fn accent() -> ui.Color { ui.Color.srgb(0xff, 0x33, 0x33, 1.0) }
+pub fn accent_dim() -> ui.Color { ui.Color.srgb(0xc8, 0x00, 0x00, 1.0) }
+pub fn error() -> ui.Color { ui.Color.srgb(0xff, 0x7a, 0x7a, 1.0) }
+pub fn border() -> ui.Color { ui.Color.srgb(0x3a, 0x3a, 0x3a, 1.0) }
+pub fn track() -> ui.Color { ui.Color.srgb(0x1f, 0x1f, 0x1f, 1.0) }
+pub fn thumb() -> ui.Color { ui.Color.srgb(0x66, 0x66, 0x66, 1.0) }
+pub fn input_bg() -> ui.Color { ui.Color.srgb(0x1c, 0x1c, 0x1c, 1.0) }
+pub fn white() -> ui.Color { ui.Color.srgb(0xff, 0xff, 0xff, 1.0) }
+pub fn thumb_ph() -> ui.Color { ui.Color.srgb(0x22, 0x22, 0x22, 1.0) }
+pub fn thumb_ph_text() -> ui.Color { ui.Color.srgb(0x55, 0x55, 0x55, 1.0) }
+pub fn bar() -> ui.Color { ui.Color.srgb(0x17, 0x17, 0x17, 1.0) }
+pub fn btn() -> ui.Color { ui.Color.srgb(0x2c, 0x2c, 0x2c, 1.0) }
+pub fn btn_hover() -> ui.Color { ui.Color.srgb(0x42, 0x42, 0x42, 1.0) }

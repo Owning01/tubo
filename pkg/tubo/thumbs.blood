@@ -1,0 +1,21 @@
+namespace tubo.thumbs
+
+// Miniaturas: decodificacion y escalado a RGBA8 con pkg/image (Blood puro).
+
+/// Pixels listos para subir como textura (RGBA8, straight alpha).
+pub struct Bitmap {
+    pub w: u32
+    pub h: u32
+    pub rgba: Vec<u8>
+}
+
+/// Decodifica una miniatura (JPEG/PNG/WebP) y la reescala a w x h.
+/// Devuelve None si los bytes estan incompletos o no son una imagen valida.
+pub fn decode_thumb(bytes: [u8], w: u32, h: u32) -> Option<Bitmap> {
+    if bytes.len() == 0 {
+        return .None
+    }
+    let src = try { image.decode(bytes, image.Caps.default())? } catch { err => return .None }
+    let out = try { image.resize(src, w, h)? } catch { err => return .None }
+    .Some(Bitmap { w: out.w, h: out.h, rgba: out.pixels })
+}

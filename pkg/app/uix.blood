@@ -1,0 +1,119 @@
+namespace tubo.app.uix
+
+// Posicionamiento absoluto: un Stack de pkg/ui apoya cada hijo en su esquina
+// superior izquierda y una columna transparente con padding lo lleva al punto
+// exacto. Copiado del patron que ya anda en Device Monitor.
+
+/// Alto de la caja de linea de Segoe UI en `size` puntos.
+pub fn line_h(size: f32) -> f32 { size * 1.3301 }
+
+/// Columna transparente cuyo contenido empieza en (x, y) dentro del stack.
+pub fn at<Msg>(mut v: ui.View<Msg>, key: str, x: f32, y: f32, body: |mut ui.View<Msg>| -> ()) {
+    let pad = ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 }
+    v.col(key, ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, pad }, body)
+}
+
+/// Columna fija de tamano (w, h) en (x, y): base de una caja clickeable.
+pub fn box_at<Msg>(mut v: ui.View<Msg>, key: str, x: f32, y: f32, w: f32, h: f32, style: ui.StyleId, body: |mut ui.View<Msg>| -> ()) {
+    let pad = ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 }
+    v.col(key, ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, pad }, { mut v =>
+        v.col("b", ui.Box { w: ui.Sizing.Fixed { pt: w }, h: ui.Sizing.Fixed { pt: h }, style: style }, body)
+    })
+}
+
+/// Caja fija en (x, y) cuyo on_input queda en la caja misma (no en el wrapper).
+pub fn input_box<Msg>(mut v: ui.View<Msg>, key: str, x: f32, y: f32, w: f32, h: f32, style: ui.StyleId, send: |move ui.InputEvent| -> ui.Reply<Msg>) {
+    let pad = ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 }
+    v.col(key, ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, pad }, { mut v =>
+        v.col("b", ui.Box { w: ui.Sizing.Fixed { pt: w }, h: ui.Sizing.Fixed { pt: h }, style: style }, |mut _v| ())
+        v.on_input(send)
+    })
+}
+
+/// Imagen subida (ui.ImageId) en (x, y) de tamano (w, h) dentro de un stack.
+pub fn image_at<Msg>(mut v: ui.View<Msg>, key: str, x: f32, y: f32, w: f32, h: f32, image: ui.ImageId) {
+    let pad = ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 }
+    v.col(key, ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, pad }, { mut v =>
+        v.image("img", ui.Size { w: w, h: h }, image)
+    })
+}
+
+/// Rectangulo pintado en (x, y) de tamano (w, h) dentro de un stack.
+pub fn rect_at<Msg>(mut v: ui.View<Msg>, key: str, x: f32, y: f32, w: f32, h: f32, style: ui.StyleId) {
+    let pad = ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 }
+    v.col(key, ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, pad }, { mut v =>
+        v.rect("r", ui.Box { w: ui.Sizing.Fixed { pt: w }, h: ui.Sizing.Fixed { pt: h }, style: style })
+    })
+}
+
+/// Texto de una linea que empieza en `x` y se centra verticalmente en `cy`.
+pub fn text_left_center<Msg>(mut v: ui.View<Msg>, key: str, x: f32, cy: f32, w: f32, text: str, size: f32, face: u8, color: ui.Color) {
+    let st = v.style(ui.Style.plain().with_color(color).with_font(ui.Font.aligned(size, face, .Left)))
+    let lh = line_h(size)
+    let pad = ui.Insets { left: x, top: cy - lh * 0.5, right: 0.0, bottom: 0.0 }
+    v.col(key, ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, pad }, { mut v =>
+        v.text_box("t", text, ui.Sizing.Fixed { pt: w }, ui.Sizing.Fixed { pt: lh }, st)
+    })
+}
+
+/// Texto de una linea que termina en `right` y se centra verticalmente en `cy`.
+pub fn text_right_center<Msg>(mut v: ui.View<Msg>, key: str, right: f32, cy: f32, w: f32, text: str, size: f32, face: u8, color: ui.Color) {
+    let st = v.style(ui.Style.plain().with_color(color).with_font(ui.Font.aligned(size, face, .Right)))
+    let lh = line_h(size)
+    let pad = ui.Insets { left: right - w, top: cy - lh * 0.5, right: 0.0, bottom: 0.0 }
+    v.col(key, ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, pad }, { mut v =>
+        v.text_box("t", text, ui.Sizing.Fixed { pt: w }, ui.Sizing.Fixed { pt: lh }, st)
+    })
+}
+
+/// Texto centrado horizontal y verticalmente en (cx, cy).
+pub fn text_center_at<Msg>(mut v: ui.View<Msg>, key: str, cx: f32, cy: f32, w: f32, text: str, size: f32, face: u8, color: ui.Color) {
+    let st = v.style(ui.Style.plain().with_color(color).with_font(ui.Font.aligned(size, face, .Center)))
+    let lh = line_h(size)
+    let pad = ui.Insets { left: cx - w * 0.5, top: cy - lh * 0.5, right: 0.0, bottom: 0.0 }
+    v.col(key, ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, pad }, { mut v =>
+        v.text_box("t", text, ui.Sizing.Fixed { pt: w }, ui.Sizing.Fixed { pt: lh }, st)
+    })
+}
+
+/// Recorta `text` con puntos suspensivos para que entre en `max_w` puntos.
+pub fn fit<Msg>(mut v: ui.View<Msg>, text: str, size: f32, face: u8, max_w: f32) -> str {
+    let font = ui.Font.sized(size, face)
+    let full = v.measure_text(text, font)
+    if full <= max_w {
+        return text.clone()
+    }
+    let n = text.len()
+    let lo: u64 = 0
+    let hi: u64 = n
+    while lo < hi {
+        let mid = lo + (hi - lo + 1) / 2
+        let cut = boundary_before(text, mid)
+        let piece = text[0..cut]
+        let w = v.measure_text(piece, font)
+        if w <= max_w {
+            lo = cut
+        } else {
+            if cut == 0 {
+                hi = 0
+            } else {
+                hi = cut - 1
+            }
+        }
+    }
+    let head = text[0..lo]
+    "$head…"
+}
+
+priv fn boundary_before(text: str, at: u64) -> u64 {
+    let n = text.len()
+    let i = if at > n { n } else { at }
+    while i > 0 && i < n {
+        let b = text.byte(i)
+        if (b & 0xC0u8) != 0x80u8 {
+            break
+        }
+        i -= 1
+    }
+    i
+}

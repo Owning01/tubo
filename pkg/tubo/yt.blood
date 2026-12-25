@@ -1,0 +1,356 @@
+namespace tubo.yt
+
+// Lo que toca el sistema: encontrar yt-dlp, mpv y curl; buscar, bajar
+// miniaturas y lanzar mpv. Los procesos se crean con std.sys (sin consola).
+
+pub struct Tools {
+    pub mpv: str
+    pub ytdlp: str
+    pub ffmpeg: str
+    pub curl: str
+}
+
+pub fn exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+fn flavor() -> std.path.PathFlavor {
+    std.path.host_flavor()
+}
+
+/// Carpeta del ejecutable actual ("" si no se puede saber).
+pub fn app_dir() -> str needs { std.sys.Process } {
+    let me = try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => return "" }
+    try { std.path.parent_in(flavor(), me)? } catch { std.NotFound { .. } => "" }
+}
+
+/// Busca `name` en los directorios de PATH.
+priv fn which(name: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    match std.sys.Env.var("PATH") {
+        .Some(p) => {
+            for dir in p.split(";") {
+                let d = std.text.trim(dir)
+                if d.len() == 0 {
+                    continue
+                }
+                let cand = "${d}\\${name}"
+                if exists(cand) {
+                    return cand
+                }
+            }
+            ""
+        }
+        .None => ""
+    }
+}
+
+priv fn under(dir: str, parts: Vec<str>) -> str {
+    let out = dir.clone()
+    for p in parts {
+        out = std.path.join_in(flavor(), out, p)
+    }
+    out
+}
+
+/// Resuelve mpv, yt-dlp y curl: variable de entorno, junto al exe, en bin/ o PATH.
+pub fn find_tools() -> Tools needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let dir = app_dir()
+    let parent = if dir.len() > 0 { try { std.path.parent_in(flavor(), dir.clone())? } catch { std.NotFound { .. } => "" } } else { "" }
+
+    let mpv = ""
+    match std.sys.Env.var("TUBO_MPV") {
+        .Some(p) => {
+            if exists(p) {
+                mpv = p.clone()
+            }
+        }
+        .None => ()
+    }
+    if mpv.len() == 0 && dir.len() > 0 {
+        let c1 = under(dir.clone(), ["mpv", "mpv.exe"])
+        if exists(c1) { mpv = c1 }
+    }
+    if mpv.len() == 0 && dir.len() > 0 {
+        let c2 = under(dir.clone(), ["bin", "mpv", "mpv.exe"])
+        if exists(c2) { mpv = c2 }
+    }
+    if mpv.len() == 0 && parent.len() > 0 {
+        let c3 = under(parent.clone(), ["bin", "mpv", "mpv.exe"])
+        if exists(c3) { mpv = c3 }
+    }
+    if mpv.len() == 0 {
+        mpv = which("mpv.exe")
+    }
+
+    let ytdlp = ""
+    match std.sys.Env.var("TUBO_YTDLP") {
+        .Some(p) => {
+            if exists(p) {
+                ytdlp = p.clone()
+            }
+        }
+        .None => ()
+    }
+    if ytdlp.len() == 0 && dir.len() > 0 {
+        let y1 = under(dir.clone(), ["yt-dlp.exe"])
+        if exists(y1) { ytdlp = y1 }
+    }
+    if ytdlp.len() == 0 && dir.len() > 0 {
+        let y2 = under(dir.clone(), ["bin", "yt-dlp.exe"])
+        if exists(y2) { ytdlp = y2 }
+    }
+    if ytdlp.len() == 0 {
+        ytdlp = which("yt-dlp.exe")
+    }
+
+    let ffmpeg = ""
+    match std.sys.Env.var("TUBO_FFMPEG") {
+        .Some(p) => {
+            if exists(p) {
+                ffmpeg = p.clone()
+            }
+        }
+        .None => ()
+    }
+    if ffmpeg.len() == 0 && dir.len() > 0 {
+        let f1 = under(dir.clone(), ["ffmpeg.exe"])
+        if exists(f1) { ffmpeg = f1 }
+    }
+    if ffmpeg.len() == 0 && dir.len() > 0 {
+        let f2 = under(dir.clone(), ["bin", "ffmpeg.exe"])
+        if exists(f2) { ffmpeg = f2 }
+    }
+    if ffmpeg.len() == 0 && parent.len() > 0 {
+        let f3 = under(parent.clone(), ["bin", "ffmpeg.exe"])
+        if exists(f3) { ffmpeg = f3 }
+    }
+    if ffmpeg.len() == 0 {
+        ffmpeg = which("ffmpeg.exe")
+    }
+
+    let curl = which("curl.exe")
+    if curl.len() == 0 {
+        let syscurl = under("C:\\Windows\\System32", ["curl.exe"])
+        if exists(syscurl) { curl = syscurl }
+    }
+    if curl.len() == 0 {
+        curl = "curl.exe"
+    }
+
+    Tools { mpv: mpv, ytdlp: ytdlp, ffmpeg: ffmpeg, curl: curl }
+}
+
+priv fn last_line(text: str) -> str {
+    let last = ""
+    for line in text.lines() {
+        let t = std.text.trim(line)
+        if t.len() > 0 {
+            last = t.clone()
+        }
+    }
+    last
+}
+
+/// Carpeta temporal del usuario ("" si no se encuentra).
+pub fn temp_dir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("TEMP") {
+        .Some(t) => { if t.len() > 0 { return t.clone() } }
+        .None => ()
+    }
+    match std.sys.Env.var("TMP") {
+        .Some(t) => { if t.len() > 0 { return t.clone() } }
+        .None => ()
+    }
+    match std.sys.Env.var("LOCALAPPDATA") {
+        .Some(t) => { if t.len() > 0 { return t.clone() } }
+        .None => ()
+    }
+    ""
+}
+
+/// Archivo donde yt-dlp deja los resultados de la busqueda.
+pub fn search_output_path() -> str needs { std.sys.Env } {
+    let dir = temp_dir()
+    if dir.len() == 0 {
+        return "tubo-search.txt"
+    }
+    std.path.join(dir, "tubo-search.txt")
+}
+
+/// Carpeta de miniaturas descargadas (cache en disco).
+pub fn thumb_dir() -> str needs { std.sys.Env } {
+    let dir = temp_dir()
+    if dir.len() == 0 {
+        return "tubo-thumbs"
+    }
+    std.path.join(dir, "tubo-thumbs")
+}
+
+/// Lanza la descarga en segundo plano (curl) de la miniatura de `id`, si no
+/// esta ya en disco. No bloquea: el archivo aparece cuando curl termina.
+pub fn fetch_thumb(curl: str, dir: str, id: str) needs { std.sys.Process, std.sys.Fs } {
+    let _ = try { std.sys.Fs.make_dir_all(dir.clone())? } catch { std.sys.IoError { .. } => () }
+    let path = std.path.join(dir.clone(), "${id}.jpg")
+    if exists(path.clone()) {
+        return
+    }
+    let url = "https://i.ytimg.com/vi/$id/mqdefault.jpg"
+    let cmd = std.sys.command(curl)
+    std.sys.arg(mut cmd, "-s")
+    std.sys.arg(mut cmd, "-L")
+    std.sys.arg(mut cmd, "--max-time")
+    std.sys.arg(mut cmd, "10")
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, path)
+    std.sys.arg(mut cmd, url)
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        own_group: false,
+        reset_sigpipe: false,
+        detached: true,
+    }
+    let child = try { std.sys.spawn_io(cmd, opts)? } catch { std.sys.IoError { .. } => return }
+    let detached = child.detach()
+    match move detached {
+        .Ok(pid) => (),
+        .Err(err) => {
+            let std.sys.IoDetachError { child: c, error: _ } = move err
+            c.abort()
+        }
+    }
+}
+
+/// Busca en YouTube con yt-dlp. Bloquea hasta que yt-dlp termina.
+pub fn search(ytdlp: str, query: str) -> Result<Vec<tubo.core.Video>, str> needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    if ytdlp.len() == 0 {
+        return .Err("No se encontró yt-dlp.exe (pip install yt-dlp o TUBO_YTDLP)")
+    }
+    let out_file = search_output_path()
+    let _ = try { std.sys.write_text(out_file.clone(), "")? } catch { std.sys.IoError { .. } => () }
+    let cmd = std.sys.command(ytdlp)
+    for a in tubo.core.search_args(query, out_file.clone()) {
+        std.sys.arg(mut cmd, a)
+    }
+    std.sys.timeout(mut cmd, 30_000_000_000u64)
+    let out: std.sys.Output = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => return .Err("No se pudo ejecutar yt-dlp ($ytdlp)") }
+    let body: str = try { std.sys.Fs.read_text(out_file.clone())? } catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
+    let vids = tubo.core.parse_results(body)
+    if vids.len() == 0 {
+        let why = last_line(out.stderr.clone())
+        if why.len() > 0 {
+            return .Err("yt-dlp: $why")
+        }
+    }
+    .Ok(vids)
+}
+
+/// Ruta del named pipe donde mpv escucha ordenes (protocolo JSON IPC).
+pub fn ipc_path(pipe: str) -> str {
+    "\\\\.\\pipe\\${pipe}"
+}
+
+/// Manda una linea JSON al servidor IPC de mpv, si esta escuchando.
+/// Solo escritura: abre el pipe, escribe y lo cierra.
+pub fn ipc_send(pipe: str, line: str) needs { std.sys.Fs } {
+    if pipe.len() == 0 {
+        return
+    }
+    let fd = try { std.sys.Fs.open(ipc_path(pipe.clone()), std.sys.OpenHow.WriteOnly)? } catch { std.sys.IoError { .. } => return }
+    let payload = "${line}\n"
+    let _ = try { std.sys.Fs.write_all(fd, payload)? } catch { std.sys.IoError { .. } => () }
+    std.sys.Fs.close_quiet(fd)
+}
+
+/// Ordenes para mpv (lineas del protocolo JSON IPC).
+pub fn cmd_pause() -> str { "{\"command\":[\"cycle\",\"pause\"]}" }
+pub fn cmd_seek(secs: i64) -> str { "{\"command\":[\"seek\",$secs,\"relative\"]}" }
+pub fn cmd_volume(delta: i64) -> str { "{\"command\":[\"add\",\"volume\",$delta]}" }
+pub fn cmd_fullscreen() -> str { "{\"command\":[\"cycle\",\"fullscreen\"]}" }
+
+/// true si el proceso `pid` sigue vivo (consulta tasklist).
+pub fn process_alive(pid: u32) -> bool needs { std.sys.Process } {
+    if pid == 0u32 {
+        return false
+    }
+    let cmd = std.sys.command("tasklist.exe")
+    std.sys.arg(mut cmd, "/FI")
+    std.sys.arg(mut cmd, "PID eq $pid")
+    std.sys.arg(mut cmd, "/FO")
+    std.sys.arg(mut cmd, "CSV")
+    std.sys.arg(mut cmd, "/NH")
+    std.sys.timeout(mut cmd, 3_000_000_000u64)
+    let out = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => return false }
+    std.text.contains(out.stdout, ",\"$pid\",")
+}
+
+/// Lanza mpv en su propia ventana para `url`. Devuelve el PID.
+/// `pipe` nombra el named pipe IPC para controlarlo; `title` se muestra ya
+/// mientras carga; si hay ffmpeg se piden hasta 1080p y si no, 720p muxed.
+pub fn play(mpv: str, ytdlp: str, ffmpeg: str, url: str, title: str, pipe: str) -> Result<u32, str> needs { std.sys.Process, std.sys.Env } {
+    if mpv.len() == 0 {
+        return .Err("No se encontró mpv.exe (TUBO_MPV o bin/mpv/mpv.exe)")
+    }
+    let cmd = std.sys.command(mpv)
+    std.sys.arg(mut cmd, "--no-terminal")
+    match std.sys.Env.var("TUBO_MPV_LOG") {
+        .Some(lp) => { if lp.len() > 0 { std.sys.arg(mut cmd, "--log-file=$lp") } }
+        .None => ()
+    }
+    std.sys.arg(mut cmd, "--force-window=yes")
+    std.sys.arg(mut cmd, "--autofit=1280x720")
+    std.sys.arg(mut cmd, "--hwdec=auto-safe")
+    std.sys.arg(mut cmd, "--cache=yes")
+    std.sys.arg(mut cmd, "--demuxer-max-bytes=64MiB")
+    std.sys.arg(mut cmd, "--demuxer-max-back-bytes=24MiB")
+    std.sys.arg(mut cmd, "--focus-on=all")
+    std.sys.arg(mut cmd, "--osc=yes")
+    if pipe.len() > 0 {
+        std.sys.arg(mut cmd, "--input-ipc-server=${ipc_path(pipe.clone())}")
+    }
+    if title.len() > 0 {
+        std.sys.arg(mut cmd, "--force-media-title=$title")
+    }
+    if ffmpeg.len() > 0 {
+        std.sys.arg(mut cmd, "--ytdl-format=bestvideo[height<=?1080]+bestaudio/best[height<=?1080]/best")
+    } else {
+        std.sys.arg(mut cmd, "--ytdl-format=b[ext=mp4][height<=?720]/b[height<=?720]/b")
+    }
+    if ytdlp.len() > 0 {
+        std.sys.arg(mut cmd, "--script-opts-append=ytdl_hook-ytdl_path=$ytdlp")
+    }
+    std.sys.arg(mut cmd, url.clone())
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        own_group: false,
+        reset_sigpipe: false,
+        detached: true,
+    }
+    let child = try { std.sys.spawn_io(cmd, opts)? } catch { std.sys.IoError { .. } => return .Err("No se pudo iniciar mpv ($mpv)") }
+    let detached = child.detach()
+    match move detached {
+        .Ok(pid) => .Ok(pid)
+        .Err(err) => {
+            let std.sys.IoDetachError { child: c, error: _ } = move err
+            c.abort()
+            .Err("No se pudo lanzar mpv en segundo plano")
+        }
+    }
+}
+
+/// Mata el mpv que lanzamos (y su yt-dlp hijo). Silencioso si ya no existe.
+pub fn stop(pid: u32) needs { std.sys.Process } {
+    if pid == 0u32 {
+        return
+    }
+    let cmd = std.sys.command("taskkill.exe")
+    std.sys.arg(mut cmd, "/F")
+    std.sys.arg(mut cmd, "/T")
+    std.sys.arg(mut cmd, "/PID")
+    std.sys.arg(mut cmd, "$pid")
+    std.sys.timeout(mut cmd, 5_000_000_000u64)
+    let _ = try { std.sys.Process.run(cmd)? } catch { std.sys.IoError { .. } => return, std.sys.Nonzero { .. } => return }
+}

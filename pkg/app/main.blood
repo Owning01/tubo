@@ -1,0 +1,659 @@
+namespace tubo.app
+
+// Tubo: un navegador minimo de YouTube sin Chromium. La interfaz es nativa
+// (pkg/ui); la busqueda la hace yt-dlp, las miniaturas curl + pkg/image y
+// el video lo reproduce mpv.
+
+pub const W: f32 = 920.0
+pub const H: f32 = 640.0
+pub const MARGIN: f32 = 18.0
+pub const FIELD_Y: f32 = 16.0
+pub const FIELD_H: f32 = 38.0
+pub const BTN_W: f32 = 96.0
+pub const STATUS_CY: f32 = 72.0
+pub const LIST_TOP: f32 = 94.0
+pub const FOOTER_H: f32 = 48.0
+pub const ROW_H: f32 = 76.0
+pub const ROW_GAP: f32 = 4.0
+pub const ROW_PAD: f32 = 4.0
+pub const SCROLLBAR_W: f32 = 12.0
+pub const SEARCH_KEY: str = "q"
+pub const THUMB_X: f32 = 6.0
+pub const THUMB_W: f32 = 120.0
+pub const THUMB_H: f32 = 67.5
+pub const TEXT_X: f32 = 138.0
+pub const THUMB_PX_W: u32 = 240u32
+pub const THUMB_PX_H: u32 = 135u32
+
+pub fn list_h() -> f32 {
+    H - LIST_TOP - FOOTER_H
+}
+
+@derive(Copy, Eq, std.Show)
+pub enum Win { Main }
+
+pub enum Msg {
+    InitFocus
+    SetQuery { text: str }
+    Submit
+    Search
+    DoSearch
+    ThumbsTick
+    Prev
+    Next
+    Play { ix: u64 }
+    Scroll { dy: f32 }
+    PlayerPause
+    PlayerBack
+    PlayerFwd
+    VolumeUp
+    VolumeDown
+    PlayerFull
+    PlayerStop
+    CheckPlayer
+    WinClose
+}
+
+/// Miniaturas decodificadas esperando subirse a la ventana (las sube el bucle
+/// principal, que es quien tiene el handle de la ventana).
+pub struct UploadJob {
+    pub ix: u64
+    pub id: str
+    pub w: u64
+    pub h: u64
+    pub rgba: Vec<u8>
+}
+
+pub struct State {
+    pub query: str = ""
+    pub results: Vec<tubo.core.Video> = []
+    pub selected: i64 = -1
+    pub last_query: str = ""
+    pub searching: bool = false
+    pub status: str = ""
+    pub status_err: bool = false
+    pub scroll: f32 = 0.0
+    pub playing_id: str = ""
+    pub playing_title: str = ""
+    pub mpv_pid: u32 = 0
+    /// Nombre del pipe IPC del mpv actual ("" si no hay).
+    pub ipc_pipe: str = ""
+    pub pipe_seq: u64 = 0
+    /// Segundos (ticks) desde que arranco el mpv actual: sirve para reintentar
+    /// si se cae al instante (YouTube a veces responde 403 en el primer intento).
+    pub play_ticks: u32 = 0
+    pub retry_ix: i64 = -1
+    pub retries: u8 = 0
+    pub focus_ready: bool = false
+    pub tools: tubo.yt.Tools = tubo.yt.Tools { mpv: "", ytdlp: "", ffmpeg: "", curl: "" }
+    pub tools_loaded: bool = false
+    /// Estado de la miniatura de cada resultado: 0 pendiente, 1 decodificada
+    /// esperando subir, 2 fallo, 3 lista (thumbs[i] valido).
+    pub thumb_state: Vec<u8> = []
+    pub thumb_tries: Vec<u8> = []
+    pub thumbs: Vec<ui.ImageId> = []
+    pub uploads: Vec<UploadJob> = []
+    pub releases: Vec<ui.ImageId> = []
+}
+
+priv fn field_id() -> ui.Id {
+    ui.key("root").child("qwrap").child(SEARCH_KEY)
+}
+
+pub fn thumbs_pending(s: State) -> bool {
+    for st in s.thumb_state {
+        if st == 0u8 || st == 1u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn shell(s: State, mut sh: ui.app.Shell<Win, Msg>) {
+    sh.window(Win.Main, "Tubo", W, H)
+    sh.on_close(Msg.WinClose)
+    if !s.focus_ready {
+        sh.every("focus", std.time.millis(150), Msg.InitFocus)
+    }
+    if thumbs_pending(s) {
+        sh.every("thumbs", std.time.millis(60), Msg.ThumbsTick)
+    }
+    if s.mpv_pid != 0u32 {
+        sh.every("mpv", std.time.millis(1000), Msg.CheckPlayer)
+    }
+}
+
+// ---- dibujo ----------------------------------------------------------------
+
+priv fn search_button(mut v: ui.View<Msg>, x: f32, y: f32, w: f32, h: f32) {
+    let plain = v.style(ui.Style.plain())
+    uix.box_at(mut v, "btn-search", x, y, w, h, plain, |mut _v| ())
+    v.on_click(Msg.Search)
+    let hot = v.is_hovered(v.last_id())
+    let bg = if hot { theme.accent() } else { theme.accent_dim() }
+    let st = v.style(ui.Style.plain().with_bg(bg).with_radius(h * 0.5))
+    uix.rect_at(mut v, "btn-search-bg", x, y, w, h, st)
+    uix.text_center_at(mut v, "btn-search-t", x + w * 0.5, y + h * 0.5, w, "Buscar", 14.0, ui.FACE_SEMIBOLD, theme.white())
+}
+
+priv fn player_button(mut v: ui.View<Msg>, key: str, x: f32, y: f32, w: f32, h: f32, label: str, move msg: Msg) {
+    let plain = v.style(ui.Style.plain())
+    uix.box_at(mut v, key, x, y, w, h, plain, |mut _v| ())
+    v.on_click(move msg)
+    let hot = v.is_hovered(v.last_id())
+    let bg = if hot { theme.btn_hover() } else { theme.btn() }
+    let st = v.style(ui.Style.plain().with_bg(bg).with_radius(6.0))
+    uix.rect_at(mut v, "${key}-bg", x, y, w, h, st)
+    uix.text_center_at(mut v, "${key}-t", x + w * 0.5, y + h * 0.5, w, label, 11.5, ui.FACE_SEMIBOLD, theme.text())
+}
+
+/// Barra del reproductor al pie: titulo y botones que mandan ordenes a mpv
+/// por su named pipe IPC (pausa, saltos, volumen, pantalla completa, cerrar).
+priv fn player_bar(mut v: ui.View<Msg>, s: State) {
+    let top = H - FOOTER_H
+    let bg = v.style(ui.Style.plain().with_bg(theme.bar()))
+    uix.rect_at(mut v, "pb-bg", 0.0, top, W, FOOTER_H, bg)
+    let line = v.style(ui.Style.plain().with_bg(theme.border()))
+    uix.rect_at(mut v, "pb-line", 0.0, top, W, 1.0, line)
+    let bh = 28.0
+    let by = top + (FOOTER_H - bh) * 0.5
+    let gap = 6.0
+    let bx = W - MARGIN
+    bx -= 62.0
+    player_button(mut v, "pb-close", bx, by, 62.0, bh, "Cerrar", Msg.PlayerStop)
+    bx -= gap + 70.0
+    player_button(mut v, "pb-full", bx, by, 70.0, bh, "Pantalla", Msg.PlayerFull)
+    bx -= gap + 46.0
+    player_button(mut v, "pb-vup", bx, by, 46.0, bh, "Vol +", Msg.VolumeUp)
+    bx -= gap + 46.0
+    player_button(mut v, "pb-vdn", bx, by, 46.0, bh, "Vol -", Msg.VolumeDown)
+    bx -= gap + 46.0
+    player_button(mut v, "pb-fwd", bx, by, 46.0, bh, "+10s", Msg.PlayerFwd)
+    bx -= gap + 46.0
+    player_button(mut v, "pb-back", bx, by, 46.0, bh, "-10s", Msg.PlayerBack)
+    bx -= gap + 66.0
+    player_button(mut v, "pb-pause", bx, by, 66.0, bh, "Pausa", Msg.PlayerPause)
+    let tw = bx - gap - (MARGIN + 4.0) - 8.0
+    if tw > 60.0 {
+        let cy = top + FOOTER_H * 0.5
+        let ptxt = uix.fit(mut v, "Reproduciendo: ${s.playing_title}", 11.5, ui.FACE_SEMIBOLD, tw)
+        uix.text_left_center(mut v, "playing", MARGIN + 4.0, cy, tw, ptxt, 11.5, ui.FACE_SEMIBOLD, theme.accent())
+    }
+}
+
+priv fn empty_state(mut v: ui.View<Msg>, s: State, w: f32, h: f32) {
+    if s.searching {
+        uix.text_center_at(mut v, "empty-msg", w * 0.5, h * 0.42, w, "Buscando…", 15.0, ui.FACE_REGULAR, theme.text2())
+    } else if s.last_query.len() > 0 {
+        uix.text_center_at(mut v, "empty-msg", w * 0.5, h * 0.42, w, "Sin resultados para \"${s.last_query}\"", 14.0, ui.FACE_REGULAR, theme.text2())
+    } else {
+        uix.text_center_at(mut v, "empty-title", w * 0.5, h * 0.36, w, "Tubo", 34.0, ui.FACE_SEMIBOLD, theme.text())
+        uix.text_center_at(mut v, "empty-sub", w * 0.5, h * 0.36 + 40.0, w, "Busca un video de YouTube y miralo en mpv, sin navegador", 14.0, ui.FACE_REGULAR, theme.text2())
+    }
+}
+
+priv fn draw_row(mut v: ui.View<Msg>, s: State, i: u64, ry: f32, row_w: f32) {
+    let plain = v.style(ui.Style.plain())
+    uix.input_box(mut v, "row-${i}", 0.0, ry, row_w, ROW_H, plain, |move e| {
+        match e.kind {
+            .Down { button: _, clicks: _ } => .Send(Msg.Play { ix: i }),
+            .Wheel { dx: _, dy, precise: _ } => .Send(Msg.Scroll { dy: dy }),
+            _ => .Pass
+        }
+    })
+    let hot = v.is_hovered(v.last_id())
+    let is_sel = i.to_i64() == s.selected
+    let is_play = s.playing_id == s.results[i].id
+    if is_sel || hot {
+        let bgcol = if is_sel { theme.selected() } else { theme.hover() }
+        let bg = v.style(ui.Style.plain().with_bg(bgcol).with_radius(8.0))
+        uix.rect_at(mut v, "row-bg-${i}", 0.0, ry, row_w, ROW_H, bg)
+    }
+    if is_sel || is_play {
+        let bar = v.style(ui.Style.plain().with_bg(theme.accent()).with_radius(2.0))
+        uix.rect_at(mut v, "row-bar-${i}", 0.0, ry + 11.0, 3.0, ROW_H - 22.0, bar)
+    }
+    // Miniatura (o su hueco mientras carga).
+    let ty = ry + (ROW_H - THUMB_H) * 0.5
+    if i < s.thumb_state.len() && s.thumb_state[i] == 3u8 && !s.thumbs[i].is_none() {
+        uix.image_at(mut v, "row-img-${i}", THUMB_X, ty, THUMB_W, THUMB_H, s.thumbs[i])
+    } else {
+        let ph = v.style(ui.Style.plain().with_bg(theme.thumb_ph()).with_radius(6.0))
+        uix.rect_at(mut v, "row-ph-${i}", THUMB_X, ty, THUMB_W, THUMB_H, ph)
+        uix.text_center_at(mut v, "row-ph-t-${i}", THUMB_X + THUMB_W * 0.5, ty + THUMB_H * 0.5, THUMB_W, "YouTube", 11.0, ui.FACE_SEMIBOLD, theme.thumb_ph_text())
+    }
+    let extra = if is_play { 74.0 } else { 0.0 }
+    let title_max = row_w - TEXT_X - 12.0 - extra
+    let title = uix.fit(mut v, s.results[i].title, 14.5, ui.FACE_SEMIBOLD, title_max)
+    let tcol = if is_sel || is_play { theme.white() } else { theme.text() }
+    uix.text_left_center(mut v, "row-t-${i}", TEXT_X, ry + 25.0, title_max, title, 14.5, ui.FACE_SEMIBOLD, tcol)
+    let meta = tubo.core.format_meta(s.results[i].channel, s.results[i].duration, s.results[i].views)
+    let meta_fit = uix.fit(mut v, meta, 11.5, ui.FACE_REGULAR, title_max)
+    uix.text_left_center(mut v, "row-m-${i}", TEXT_X, ry + 49.0, title_max, meta_fit, 11.5, ui.FACE_REGULAR, theme.muted())
+    if is_play {
+        uix.text_right_center(mut v, "row-live-${i}", row_w - 12.0, ry + ROW_H * 0.5, 70.0, "SONANDO", 9.5, ui.FACE_SEMIBOLD, theme.accent())
+    }
+}
+
+priv fn draw(_w: Win, s: State, mut v: ui.View<Msg>) {
+    v.stack("root", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }, { mut v =>
+        let page_st = v.style(ui.Style.plain().with_bg(theme.page()))
+        v.rect("page", ui.Box.fill().with_style(page_st))
+
+        // Atajos de teclado (nivel ventana).
+        v.key(ui.KeyIn.Enter, ui.Mods {}, Msg.Submit)
+        v.key(ui.KeyIn.Down, ui.Mods {}, Msg.Next)
+        v.key(ui.KeyIn.Up, ui.Mods {}, Msg.Prev)
+
+        // Barra de busqueda.
+        let fw = W - MARGIN * 2.0 - BTN_W - 8.0
+        let fst = v.style(ui.Style.plain().with_bg(theme.input_bg()).with_radius(FIELD_H * 0.5).with_border(1.0, theme.border()).with_color(theme.text()).with_pad_xy(16.0, 8.0))
+        let fspec = ui.FieldSpec { w: ui.Sizing.Fixed { pt: fw }, h: ui.Sizing.Fixed { pt: FIELD_H }, font: .Some(ui.Font.sized(15.0, ui.FACE_REGULAR)), style: fst }
+        uix.at(mut v, "qwrap", MARGIN, FIELD_Y, { mut v =>
+            v.field(SEARCH_KEY, "Buscar en YouTube…", s.query.clone(), fspec, |move text| Msg.SetQuery { text: text })
+        })
+        search_button(mut v, W - MARGIN - BTN_W, FIELD_Y, BTN_W, FIELD_H)
+
+        // Estado de la busqueda.
+        let st_col = if s.status_err { theme.error() } else { theme.text2() }
+        let st_txt = uix.fit(mut v, s.status.clone(), 12.5, ui.FACE_REGULAR, W - MARGIN * 2.0 - 8.0)
+        uix.text_left_center(mut v, "status", MARGIN + 4.0, STATUS_CY, W - MARGIN * 2.0 - 8.0, st_txt, 12.5, ui.FACE_REGULAR, st_col)
+
+        // Lista de resultados (recortada, con scroll propio).
+        let lw = W - MARGIN * 2.0
+        let lh = list_h()
+        let clip = v.style(ui.Style { clip_children: true, ..ui.Style.plain() })
+        let pad = ui.Insets { left: MARGIN, top: LIST_TOP, right: 0.0, bottom: 0.0 }
+        v.col("listwrap", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, pad }, { mut v =>
+            v.stack("list", ui.Box { w: ui.Sizing.Fixed { pt: lw }, h: ui.Sizing.Fixed { pt: lh }, style: clip }, { mut v =>
+                let n = s.results.len()
+                if n == 0 {
+                    empty_state(mut v, s, lw, lh)
+                } else {
+                    let row_w = lw - SCROLLBAR_W
+                    for i in 0..n {
+                        let ry = ROW_PAD + i.to_f32() * (ROW_H + ROW_GAP) - s.scroll
+                        if ry < 0.0 { continue }
+                        if ry >= lh { break }
+                        draw_row(mut v, s, i, ry, row_w)
+                    }
+                }
+            })
+            v.on_input(|move e| {
+                match e.kind {
+                    .Wheel { dx: _, dy, precise: _ } => .Send(Msg.Scroll { dy: dy }),
+                    _ => .Pass
+                }
+            })
+        })
+
+        // Barra de scroll.
+        let content_h = list_content_h(s.results.len())
+        if content_h > lh {
+            let sx = MARGIN + lw - 5.0
+            let track_st = v.style(ui.Style.plain().with_bg(theme.track()).with_radius(2.0))
+            uix.rect_at(mut v, "sb-track", sx, LIST_TOP, 4.0, lh, track_st)
+            let th_raw = lh * lh / content_h
+            let th = if th_raw < 28.0 { 28.0 } else { th_raw }
+            let mx = content_h - lh
+            let frac = if mx > 0.0 { s.scroll / mx } else { 0.0 }
+            let ty = LIST_TOP + (lh - th) * frac
+            let th_st = v.style(ui.Style.plain().with_bg(theme.thumb()).with_radius(2.0))
+            uix.rect_at(mut v, "sb-thumb", sx, ty, 4.0, th, th_st)
+        }
+
+        // Pie: controles del reproductor si hay algo sonando; si no, atajos.
+        if s.mpv_pid != 0u32 {
+            player_bar(mut v, s)
+        } else {
+            let fy = H - FOOTER_H * 0.5
+            let hint = "↑ ↓ elegir · Enter buscar / reproducir · clic para ver"
+            uix.text_right_center(mut v, "hint", W - MARGIN - 4.0, fy, 430.0, hint, 11.0, ui.FACE_REGULAR, theme.muted())
+        }
+    })
+}
+
+// ---- estado ----------------------------------------------------------------
+
+pub fn list_content_h(n: u64) -> f32 {
+    if n == 0 {
+        return 0.0
+    }
+    ROW_PAD * 2.0 + n.to_f32() * (ROW_H + ROW_GAP) - ROW_GAP
+}
+
+pub fn max_scroll(s: State) -> f32 {
+    let vh = list_h()
+    let ch = list_content_h(s.results.len())
+    if ch > vh { ch - vh } else { 0.0 }
+}
+
+priv fn ensure_visible(mut s: State) {
+    if s.selected < 0 {
+        return
+    }
+    let ix = s.selected.to_u64()
+    let top = ROW_PAD + ix.to_f32() * (ROW_H + ROW_GAP)
+    let bottom = top + ROW_H
+    let vh = list_h()
+    if top < s.scroll {
+        s.scroll = top
+    }
+    if bottom > s.scroll + vh {
+        s.scroll = bottom - vh
+    }
+    let mx = max_scroll(s)
+    s.scroll = std.num.clamp(s.scroll, 0.0, mx)
+}
+
+priv fn move_sel(mut s: State, delta: i64) {
+    let n = s.results.len().to_i64()
+    if n <= 0 {
+        return
+    }
+    let cur = if s.selected < 0 { 0 } else { s.selected }
+    let next = cur + delta
+    if next < 0 {
+        s.selected = 0
+    } else if next >= n {
+        s.selected = n - 1
+    } else {
+        s.selected = next
+    }
+    ensure_visible(mut s)
+}
+
+priv fn ensure_tools(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if s.tools_loaded {
+        return
+    }
+    s.tools = tubo.yt.find_tools()
+    s.tools_loaded = true
+}
+
+priv fn stop_mpv(mut s: State) needs { std.sys.Process } {
+    if s.mpv_pid != 0u32 {
+        tubo.yt.stop(s.mpv_pid)
+        s.mpv_pid = 0
+    }
+    s.ipc_pipe = ""
+}
+
+/// Manda una orden al mpv que esta sonando (si esta escuchando).
+priv fn ipc(s: State, line: str) needs { std.sys.Fs } {
+    if s.ipc_pipe.len() == 0 {
+        return
+    }
+    tubo.yt.ipc_send(s.ipc_pipe.clone(), line)
+}
+
+priv fn start_play(mut s: State, ix: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if ix >= s.results.len() {
+        return
+    }
+    ensure_tools(mut s)
+    let url = tubo.core.watch_url(s.results[ix].id)
+    stop_mpv(mut s)
+    s.pipe_seq += 1u64
+    let pipe = "tubo-mpv-${s.pipe_seq}"
+    let res = tubo.yt.play(s.tools.mpv.clone(), s.tools.ytdlp.clone(), s.tools.ffmpeg.clone(), url, s.results[ix].title.clone(), pipe.clone())
+    match res {
+        .Ok(pid) => {
+            s.mpv_pid = pid
+            s.ipc_pipe = pipe
+            s.play_ticks = 0
+            s.retry_ix = ix.to_i64()
+            s.playing_id = s.results[ix].id.clone()
+            s.playing_title = s.results[ix].title.clone()
+            s.selected = ix.to_i64()
+            s.status_err = false
+            ensure_visible(mut s)
+        }
+        .Err(e) => {
+            s.status = e
+            s.status_err = true
+        }
+    }
+}
+
+/// Suelta las texturas de la lista anterior y prepara los huecos para la nueva.
+priv fn reset_thumbs(mut s: State) {
+    for img in s.thumbs {
+        if !img.is_none() {
+            s.releases.push(img)
+        }
+    }
+    s.thumbs = []
+    s.thumb_state = []
+    s.thumb_tries = []
+    s.uploads = []
+}
+
+priv fn thumb_tick(mut s: State) needs { std.sys.Fs, std.sys.Env } {
+    let dir = tubo.yt.thumb_dir()
+    let budget = 3u64
+    let started = 0u64
+    let i = 0u64
+    let n = s.results.len()
+    while i < n && started < budget {
+        if s.thumb_state[i] == 0u8 {
+            let path = std.path.join(dir.clone(), "${s.results[i].id}.jpg")
+            if tubo.yt.exists(path.clone()) {
+                started += 1u64
+                let bytes: Vec<u8> = try { std.sys.Fs.read(path.clone())? } catch { std.sys.IoError { .. } => [] }
+                match tubo.thumbs.decode_thumb(bytes, THUMB_PX_W, THUMB_PX_H) {
+                    .Some(bmp) => {
+                        s.thumb_state[i] = 1u8
+                        s.uploads.push(UploadJob { ix: i, id: s.results[i].id.clone(), w: bmp.w.to_u64(), h: bmp.h.to_u64(), rgba: bmp.rgba })
+                    }
+                    .None => {
+                        s.thumb_tries[i] += 1u8
+                        if s.thumb_tries[i] >= 45u8 {
+                            s.thumb_state[i] = 2u8
+                        }
+                    }
+                }
+            } else {
+                s.thumb_tries[i] += 1u8
+                if s.thumb_tries[i] >= 80u8 {
+                    s.thumb_state[i] = 2u8
+                }
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn begin_search(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    let q = std.text.trim(s.query).clone()
+    if q.len() == 0 {
+        s.status = "Escribi que queres ver y apreta Enter."
+        s.status_err = false
+        return
+    }
+    s.searching = true
+    s.status = "Buscando \"$q\"…"
+    s.status_err = false
+    reset_thumbs(mut s)
+    s.results = []
+    s.selected = -1
+    s.scroll = 0.0
+    s.last_query = ""
+    cmds.after(std.time.millis(30), Msg.DoSearch)
+}
+
+priv fn do_search(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    ensure_tools(mut s)
+    let q = std.text.trim(s.query).clone()
+    let res = tubo.yt.search(s.tools.ytdlp.clone(), q.clone())
+    s.searching = false
+    match res {
+        .Ok(vids) => {
+            s.results = vids
+            s.last_query = q
+            let cnt = s.results.len()
+            if cnt > 0 {
+                s.selected = 0
+                s.scroll = 0.0
+                s.status = "$cnt resultados · Enter reproduce el primero"
+                s.status_err = false
+                let dir = tubo.yt.thumb_dir()
+                let curl = s.tools.curl.clone()
+                for i in 0..s.results.len() {
+                    s.thumbs.push(ui.ImageId.none())
+                    s.thumb_state.push(0u8)
+                    s.thumb_tries.push(0u8)
+                    tubo.yt.fetch_thumb(curl.clone(), dir.clone(), s.results[i].id.clone())
+                }
+            } else {
+                s.selected = -1
+                s.status = "Sin resultados para \"${s.last_query}\""
+                s.status_err = false
+            }
+        }
+        .Err(e) => {
+            s.results = []
+            s.selected = -1
+            s.last_query = ""
+            s.status = e
+            s.status_err = true
+        }
+    }
+}
+
+priv fn submit(mut s: State, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let q = std.text.trim(s.query).clone()
+    if q.len() == 0 {
+        s.status = "Escribi que queres ver y apreta Enter."
+        s.status_err = false
+        return
+    }
+    if q == s.last_query && s.results.len() > 0 {
+        let ix = if s.selected >= 0 { s.selected.to_u64() } else { 0u64 }
+        s.retries = 0
+        start_play(mut s, ix)
+        return
+    }
+    begin_search(mut s, mut cmds)
+}
+
+priv fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    match move msg {
+        .InitFocus => {
+            s.focus_ready = true
+            cmds.focus(field_id())
+        }
+        .SetQuery { text } => {
+            s.query = text
+        }
+        .Submit => submit(mut s, mut cmds)
+        .Search => {
+            let q = std.text.trim(s.query).clone()
+            if q == s.last_query && s.results.len() > 0 {
+                reset_thumbs(mut s)
+                s.last_query = ""
+            }
+            begin_search(mut s, mut cmds)
+        }
+        .DoSearch => do_search(mut s)
+        .ThumbsTick => thumb_tick(mut s)
+        .Prev => move_sel(mut s, -1)
+        .Next => move_sel(mut s, 1)
+        .Play { ix } => {
+            s.retries = 0
+            start_play(mut s, ix)
+        }
+        .Scroll { dy } => {
+            let mx = max_scroll(s)
+            s.scroll = std.num.clamp(s.scroll + dy, 0.0, mx)
+        }
+        .PlayerPause => ipc(s, tubo.yt.cmd_pause())
+        .PlayerBack => ipc(s, tubo.yt.cmd_seek(-10))
+        .PlayerFwd => ipc(s, tubo.yt.cmd_seek(10))
+        .VolumeUp => ipc(s, tubo.yt.cmd_volume(5))
+        .VolumeDown => ipc(s, tubo.yt.cmd_volume(-5))
+        .PlayerFull => ipc(s, tubo.yt.cmd_fullscreen())
+        .PlayerStop => {
+            stop_mpv(mut s)
+            s.retry_ix = -1
+            s.retries = 0
+            s.playing_id = ""
+            s.playing_title = ""
+            s.status = "Reproducción detenida"
+            s.status_err = false
+        }
+        .CheckPlayer => {
+            if s.mpv_pid != 0u32 && !tubo.yt.process_alive(s.mpv_pid) {
+                let early = s.play_ticks <= 12u32 && s.retries < 2u8 && s.retry_ix >= 0
+                s.mpv_pid = 0
+                s.ipc_pipe = ""
+                if early {
+                    // Se cayo al arrancar (p. ej. 403 pasajero de YouTube): reintenta.
+                    s.retries += 1u8
+                    let ix = s.retry_ix.to_u64()
+                    start_play(mut s, ix)
+                } else {
+                    s.playing_id = ""
+                    s.playing_title = ""
+                    s.retry_ix = -1
+                    s.retries = 0
+                }
+            } else if s.mpv_pid != 0u32 {
+                s.play_ticks += 1u32
+            }
+        }
+        .WinClose => {
+            stop_mpv(mut s)
+            cmds.quit()
+        }
+    }
+}
+
+/// Sube al GPU las miniaturas ya decodificadas y libera las viejas. Corre en el
+/// bucle principal, justo despues de cada turno del Runner.
+priv fn pump_thumbs(mut s: State, mut r: ui.app.Runner<Win, Msg>) needs { ui.WindowHost } {
+    let changed = false
+    if s.releases.len() > 0 {
+        let ids = std.mem.take(mut s.releases)
+        for id in ids {
+            let _ = r.with_window(Win.Main, |mut sh| { sh.release_image(id) })
+        }
+    }
+    if s.uploads.len() > 0 {
+        let jobs = std.mem.take(mut s.uploads)
+        for job in jobs {
+            let up = job
+            let img = ui.ImageId.none()
+            let _ = r.with_window(Win.Main, |mut sh| {
+                img = sh.upload_image(up.rgba.view_of(), up.w, up.h)
+            })
+            if img.is_none() {
+                if up.ix < s.thumb_state.len() && s.thumb_state[up.ix] == 1u8 {
+                    s.thumb_state[up.ix] = 2u8
+                }
+            } else if up.ix < s.results.len() && s.results[up.ix].id == up.id && s.thumb_state[up.ix] == 1u8 {
+                s.thumbs[up.ix] = img
+                s.thumb_state[up.ix] = 3u8
+                changed = true
+            } else {
+                s.releases.push(img)
+            }
+        }
+    }
+    if changed {
+        r.invalidate(Win.Main)
+    }
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, std.sys.Host } {
+        let state = State {}
+        let r = ui.app.Runner.open<Win, Msg>()
+        defer r.close()
+        while r.next(mut state, shell, draw, update) {
+            pump_thumbs(mut state, mut r)
+        }
+        stop_mpv(mut state)
+        0u8
+    }
+}
