@@ -22,47 +22,70 @@ pub struct SearchPage {
     pub continuation: str = ""
 }
 
-/// Calidad elegida para reproducir en mpv.
+/// Calidad elegida para reproducir en mpv (orden estilo YouTube).
 @derive(Copy, Eq, std.Show)
 pub enum Quality {
+    Q1440
     Q1080
     Q720
-    Q1440
+    Q480
+    Q360
     Audio
 }
 
 pub fn Quality.label(q: Quality) -> str {
     match q {
+        .Q1440 => "1440p"
         .Q1080 => "1080p"
         .Q720 => "720p"
-        .Q1440 => "1440p"
-        .Audio => "Audio"
+        .Q480 => "480p"
+        .Q360 => "360p"
+        .Audio => "Solo Audio"
     }
 }
 
 pub fn Quality.code(q: Quality) -> str {
     match q {
+        .Q1440 => "1440p"
         .Q1080 => "1080p"
         .Q720 => "720p"
-        .Q1440 => "1440p"
+        .Q480 => "480p"
+        .Q360 => "360p"
         .Audio => "audio"
     }
 }
 
+pub fn Quality.is_hd(q: Quality) -> bool {
+    match q {
+        .Q1440 => true
+        .Q1080 => true
+        .Q720 => true
+        _ => false
+    }
+}
+
+pub fn Quality.all() -> Vec<Quality> {
+    [.Q1440, .Q1080, .Q720, .Q480, .Q360, .Audio]
+}
+
 pub fn Quality.from_code(s: str) -> Quality {
     let t = std.text.trim(s)
-    if t == "720p" { return .Q720 }
     if t == "1440p" { return .Q1440 }
-    if t == "audio" || t == "Audio" { return .Audio }
+    if t == "720p" { return .Q720 }
+    if t == "480p" { return .Q480 }
+    if t == "360p" { return .Q360 }
+    if t == "audio" || t == "Audio" || t == "Solo Audio" { return .Audio }
     .Q1080
 }
 
 pub fn Quality.next(q: Quality) -> Quality {
     match q {
+        .Q1440 => .Q1080
         .Q1080 => .Q720
-        .Q720 => .Q1440
-        .Q1440 => .Audio
-        .Audio => .Q1080
+        .Q720 => .Q480
+        .Q480 => .Q360
+        .Q360 => .Audio
+        .Audio => .Q1440
     }
 }
 
@@ -90,7 +113,50 @@ pub fn ytdl_format(q: Quality, has_ffmpeg: bool) -> str {
                 "b[ext=mp4][height<=?720]/b[height<=?720]/b"
             }
         }
+        .Q480 => {
+            if has_ffmpeg {
+                "bestvideo[height<=?480]+bestaudio/best[height<=?480]/best"
+            } else {
+                "b[ext=mp4][height<=?480]/b[height<=?480]/b"
+            }
+        }
+        .Q360 => {
+            if has_ffmpeg {
+                "bestvideo[height<=?360]+bestaudio/best[height<=?360]/best"
+            } else {
+                "b[ext=mp4][height<=?360]/b[height<=?360]/b"
+            }
+        }
     }
+}
+
+pub fn format_speed(pct: i64) -> str {
+    if pct == 100i64 { return "Normal" }
+    if pct == 25i64 { return "0.25x" }
+    if pct == 50i64 { return "0.5x" }
+    if pct == 75i64 { return "0.75x" }
+    if pct == 125i64 { return "1.25x" }
+    if pct == 150i64 { return "1.5x" }
+    if pct == 175i64 { return "1.75x" }
+    if pct == 200i64 { return "2x" }
+    let whole = pct / 100i64
+    let frac = pct % 100i64
+    if frac == 0i64 { "${whole}x" } else { "${whole}.${frac}x" }
+}
+
+pub fn speed_mpv_str(pct: i64) -> str {
+    if pct == 25i64 { return "0.25" }
+    if pct == 50i64 { return "0.5" }
+    if pct == 75i64 { return "0.75" }
+    if pct == 125i64 { return "1.25" }
+    if pct == 150i64 { return "1.5" }
+    if pct == 175i64 { return "1.75" }
+    if pct == 200i64 { return "2.0" }
+    "1.0"
+}
+
+pub fn speed_options() -> Vec<i64> {
+    [25i64, 50i64, 75i64, 100i64, 125i64, 150i64, 175i64, 200i64]
 }
 
 /// Video guardado en el historial local o en favoritos.
@@ -110,6 +176,9 @@ pub struct RecentVideo {
 @derive(std.Json)
 pub struct History {
     pub quality: str = "1080p"
+    pub volume: i64 = 100
+    pub audio_boost: bool = true
+    pub speed_pct: i64 = 100
     pub queries: Vec<str> = []
     pub recent: Vec<RecentVideo> = []
     pub favorites: Vec<RecentVideo> = []
@@ -119,7 +188,7 @@ pub const HISTORY_MAX: u64 = 50u64
 pub const FAVORITES_MAX: u64 = 200u64
 
 pub fn History.new() -> History {
-    History { quality: "1080p", queries: [], recent: [], favorites: [] }
+    History { quality: "1080p", volume: 100i64, audio_boost: true, speed_pct: 100i64, queries: [], recent: [], favorites: [] }
 }
 
 priv fn clone_recent(r: RecentVideo) -> RecentVideo {
@@ -347,10 +416,175 @@ pub fn is_marked_live(duration: str) -> bool {
     std.text.trim(duration) == "NA"
 }
 
+/// Reemplaza la primera aparicion de `pat` por `rep` en `s` (UTF-8 seguro).
+pub fn replace_first(s: str, pat: str, rep: str) -> str {
+    if pat.len() == 0u64 {
+        return s.clone()
+    }
+    let pos = try { s.find(pat)? } catch { std.NotFound { .. } => return s.clone() }
+    let out = ""
+    if pos > 0u64 {
+        out.push(s[0u64..pos])
+    }
+    out.push(rep)
+    let after = pos + pat.len()
+    if after < s.len() {
+        out.push(s[after..s.len()])
+    }
+    out
+}
+
+/// Spec del storyboard de YouTube (miniaturas de la barra de progreso).
+pub struct Storyboard {
+    pub base_url: str = ""
+    pub level: u32 = 0
+    pub tile_w: u32 = 0
+    pub tile_h: u32 = 0
+    pub count: u32 = 0
+    pub cols: u32 = 0
+    pub rows: u32 = 0
+    pub interval_ms: u32 = 0
+    pub name_tmpl: str = ""
+    pub sigh: str = ""
+}
+
+/// Coordenadas y URL de una miniatura concreta dentro de una hoja storyboard.
+pub struct SbFrame {
+    pub sheet: u32 = 0
+    pub col: u32 = 0
+    pub row: u32 = 0
+    pub url: str = ""
+}
+
+priv fn parse_u32_safe(s: str) -> Option<u32> {
+    let t = std.text.trim(s)
+    if t.len() == 0u64 {
+        return .None
+    }
+    let n = try { std.num.parse_u64(t)? } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    .Some(n.to_u32())
+}
+
+/// Parsea `playerStoryboardSpecRenderer.spec` de YouTube y elige el nivel optimo
+/// (prefiere 160x90; si no, el mayor <= 320; si no, el ultimo valido).
+pub fn parse_storyboard_spec(spec: str) -> Option<Storyboard> {
+    let raw = std.text.trim(spec)
+    if raw.len() == 0u64 {
+        return .None
+    }
+    let parts: Vec<str> = []
+    for p in raw.split("|") {
+        parts.push(p.clone())
+    }
+    if parts.len() < 2u64 {
+        return .None
+    }
+    let base_url = parts[0u64].clone()
+    if !base_url.starts_with("http") {
+        return .None
+    }
+    let best: Option<Storyboard> = .None
+    let best_is_160 = false
+    for i in 1u64..parts.len() {
+        let lvl = (i - 1u64).to_u32()
+        let fields: Vec<str> = []
+        for f in parts[i].split("#") {
+            fields.push(f.clone())
+        }
+        if fields.len() < 8u64 {
+            continue
+        }
+        let tw = match parse_u32_safe(fields[0u64]) { .Some(v) => v, .None => continue }
+        let th = match parse_u32_safe(fields[1u64]) { .Some(v) => v, .None => continue }
+        let cnt = match parse_u32_safe(fields[2u64]) { .Some(v) => v, .None => continue }
+        let cols = match parse_u32_safe(fields[3u64]) { .Some(v) => v, .None => continue }
+        let rows = match parse_u32_safe(fields[4u64]) { .Some(v) => v, .None => continue }
+        let iv = match parse_u32_safe(fields[5u64]) { .Some(v) => v, .None => 0u32 }
+        if tw == 0u32 || th == 0u32 || cnt == 0u32 || cols == 0u32 || rows == 0u32 {
+            continue
+        }
+        let cand = Storyboard {
+            base_url: base_url.clone()
+            level: lvl
+            tile_w: tw
+            tile_h: th
+            count: cnt
+            cols: cols
+            rows: rows
+            interval_ms: iv
+            name_tmpl: fields[6u64].clone()
+            sigh: fields[7u64].clone()
+        }
+        if tw == 160u32 {
+            best = .Some(cand)
+            best_is_160 = true
+        } else if !best_is_160 && tw <= 320u32 {
+            best = .Some(cand)
+        } else if best is .None {
+            best = .Some(cand)
+        }
+    }
+    best
+}
+
+pub fn Storyboard.sheet_url(sb: Storyboard, sheet: u32) -> str {
+    let lvl_s = ""
+    std.text.push_u64(mut lvl_s, sb.level.to_u64())
+    let m_s = ""
+    std.text.push_u64(mut m_s, sheet.to_u64())
+    let name = replace_first(sb.name_tmpl, "$$M", m_s)
+    let url = replace_first(sb.base_url, "$$L", lvl_s)
+    url = replace_first(url, "$$N", name)
+    if sb.sigh.len() > 0u64 {
+        let sep = if url.contains("?") { "&" } else { "?" }
+        url.push("${sep}sigh=${sb.sigh}")
+    }
+    url
+}
+
+pub fn Storyboard.frame_for(sb: Storyboard, pos_ms: i64, dur_ms: i64) -> Option<SbFrame> {
+    if sb.count == 0u32 || sb.cols == 0u32 || sb.rows == 0u32 {
+        return .None
+    }
+    let p = if pos_ms < 0i64 { 0i64 } else { pos_ms }
+    let idx: u32 = if sb.interval_ms > 0u32 {
+        (p / sb.interval_ms.to_i64()).to_u32()
+    } else if dur_ms > 0i64 {
+        ((p * sb.count.to_i64()) / dur_ms).to_u32()
+    } else {
+        0u32
+    }
+    let max_idx = sb.count - 1u32
+    if idx > max_idx {
+        idx = max_idx
+    }
+    let per_sheet = sb.cols * sb.rows
+    let sheet = idx / per_sheet
+    let rem = idx % per_sheet
+    let row = rem / sb.cols
+    let col = rem % sb.cols
+    .Some(SbFrame {
+        sheet: sheet
+        col: col
+        row: row
+        url: sb.sheet_url(sheet)
+    })
+}
+
 priv fn jget_obj_i64(v: view std.json.Value, key: str, fallback: i64) -> i64 {
     match v.get_view(key) {
         .Some(x) => match x.as_i64() {
             .Some(n) => n
+            .None => fallback
+        }
+        .None => fallback
+    }
+}
+
+priv fn jget_obj_bool(v: view std.json.Value, key: str, fallback: bool) -> bool {
+    match v.get_view(key) {
+        .Some(x) => match x.as_bool() {
+            .Some(b) => b
             .None => fallback
         }
         .None => fallback
@@ -421,7 +655,12 @@ priv fn decode_history_legacy(text: str) -> History {
     }
     let recent = jget_recent_list(root, "recent", HISTORY_MAX)
     let favorites = jget_recent_list(root, "favorites", FAVORITES_MAX)
-    History { quality: quality, queries: queries, recent: recent, favorites: favorites }
+    let raw_vol = jget_obj_i64(root, "volume", 100i64)
+    let volume = if raw_vol < 0i64 { 0i64 } else if raw_vol > 150i64 { 150i64 } else { raw_vol }
+    let audio_boost = jget_obj_bool(root, "audio_boost", true)
+    let raw_spd = jget_obj_i64(root, "speed_pct", 100i64)
+    let speed_pct = if raw_spd < 25i64 || raw_spd > 200i64 { 100i64 } else { raw_spd }
+    History { quality: quality, volume: volume, audio_boost: audio_boost, speed_pct: speed_pct, queries: queries, recent: recent, favorites: favorites }
 }
 
 pub fn History.encode(h: History) -> str {

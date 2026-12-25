@@ -129,13 +129,27 @@ test "parse_innertube_search maneja continuacion y JSON invalido" {
 
 test "Quality, ytdl_format y format_time" {
     assert Quality.label(.Q1080) == "1080p"
+    assert Quality.label(.Audio) == "Solo Audio"
+    assert Quality.is_hd(.Q1440)
+    assert Quality.is_hd(.Q1080)
+    assert Quality.is_hd(.Q720)
+    assert !Quality.is_hd(.Q480)
+    assert !Quality.is_hd(.Q360)
+    assert !Quality.is_hd(.Audio)
+    assert Quality.all().len() == 6u64
+    assert Quality.next(.Q1440) == .Q1080
     assert Quality.next(.Q1080) == .Q720
-    assert Quality.next(.Q720) == .Q1440
-    assert Quality.next(.Q1440) == .Audio
-    assert Quality.next(.Audio) == .Q1080
+    assert Quality.next(.Q720) == .Q480
+    assert Quality.next(.Q480) == .Q360
+    assert Quality.next(.Q360) == .Audio
+    assert Quality.next(.Audio) == .Q1440
     assert Quality.from_code("audio") == .Audio
+    assert Quality.from_code("480p") == .Q480
+    assert Quality.from_code("360p") == .Q360
     assert ytdl_format(.Audio, true) == "bestaudio/best"
     assert ytdl_format(.Q1080, false) == "b[ext=mp4][height<=?720]/b[height<=?720]/b"
+    assert ytdl_format(.Q480, true).contains("480")
+    assert ytdl_format(.Q360, false).contains("360")
     assert ytdl_format(.Q1440, true).contains("1440")
     assert format_time(-5) == "0:00"
     assert format_time(7) == "0:07"
@@ -291,4 +305,50 @@ test "helpers UTF-8 no hacen trap con caracteres multibyte" {
     assert first_char("Álvaro") == "Á"
     assert first_char("Tubo") == "T"
     assert first_char("") == ""
+}
+
+test "parse_storyboard_spec y frame_for eligen nivel 160x90 y calculan hoja" {
+    let spec = "https://i.ytimg.com/sb/dQw4w9WgXcQ/storyboard3_L$$L/$$N.jpg?sqp=abc|48#27#100#10#10#0#default#rs$$L0|80#45#108#10#10#2000#M$$M#rs$$L1|160#90#108#5#5#2000#M$$M#rs$$L2|320#180#108#3#3#2000#M$$M#rs$$L3"
+    let .Some(sb) = parse_storyboard_spec(spec) else { assert false; return }
+    assert sb.level == 2u32
+    assert sb.tile_w == 160u32
+    assert sb.tile_h == 90u32
+    assert sb.cols == 5u32
+    assert sb.rows == 5u32
+    assert sb.interval_ms == 2000u32
+    let .Some(f0) = sb.frame_for(0i64, 213000i64) else { assert false; return }
+    assert f0.sheet == 0u32
+    assert f0.row == 0u32
+    assert f0.col == 0u32
+    assert f0.url == "https://i.ytimg.com/sb/dQw4w9WgXcQ/storyboard3_L2/M0.jpg?sqp=abc&sigh=rs$$L2"
+    let .Some(f1) = sb.frame_for(54000i64, 213000i64) else { assert false; return }
+    // 54000 / 2000 = 27 -> sheet 1 (25 por hoja), rem 2 -> row 0, col 2
+    assert f1.sheet == 1u32
+    assert f1.row == 0u32
+    assert f1.col == 2u32
+    let .Some(fl) = sb.frame_for(999999i64, 213000i64) else { assert false; return }
+    // clamp a 107 -> sheet 4, rem 7 -> row 1, col 2
+    assert fl.sheet == 4u32
+    assert fl.row == 1u32
+    assert fl.col == 2u32
+    assert parse_storyboard_spec("") is .None
+    assert parse_storyboard_spec("invalido") is .None
+}
+
+test "History decode preserva volume y aplica default 100" {
+    let old_json = "{\"quality\":\"720p\",\"queries\":[],\"recent\":[]}"
+    let ho = History.decode(old_json)
+    assert ho.volume == 100i64
+    assert ho.audio_boost
+    assert ho.speed_pct == 100i64
+    let v_json = "{\"quality\":\"1080p\",\"volume\":130,\"audio_boost\":false,\"speed_pct\":150,\"queries\":[],\"recent\":[]}"
+    let hv = History.decode(v_json)
+    assert hv.volume == 130i64
+    assert !hv.audio_boost
+    assert hv.speed_pct == 150i64
+    assert format_speed(100i64) == "Normal"
+    assert format_speed(125i64) == "1.25x"
+    assert format_speed(200i64) == "2x"
+    assert speed_mpv_str(150i64) == "1.5"
+    assert speed_options().len() == 8u64
 }

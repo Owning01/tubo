@@ -22,6 +22,12 @@ pub shareable extern service WinTubo {
     fn tb_win_suggest_poll(gen: u64) -> i32 = "tb_win_suggest_poll";
     fn tb_win_suggest_len(gen: u64) -> u64 = "tb_win_suggest_len";
     fn tb_win_suggest_copy(gen: u64, mut out: [u8]) -> u64 = "tb_win_suggest_copy";
+    fn tb_win_sb_start(vid: [u8]) -> u64 = "tb_win_sb_start";
+    fn tb_win_sb_poll(gen: u64) -> i32 = "tb_win_sb_poll";
+    fn tb_win_sb_len(gen: u64) -> u64 = "tb_win_sb_len";
+    fn tb_win_sb_copy(gen: u64, mut out: [u8]) -> u64 = "tb_win_sb_copy";
+    fn tb_win_sb_sheet_start(url: [u8], path: [u8]) -> u64 = "tb_win_sb_sheet_start";
+    fn tb_win_sb_sheet_poll(gen: u64) -> i32 = "tb_win_sb_sheet_poll";
     fn tb_win_thumb_clear() = "tb_win_thumb_clear";
     fn tb_win_thumb_queue(dir: [u8], id: [u8]) = "tb_win_thumb_queue";
     fn tb_win_thumb_ready_seq() -> u64 = "tb_win_thumb_ready_seq";
@@ -31,7 +37,10 @@ pub shareable extern service WinTubo {
     fn tb_win_video_ensure() -> u64 = "tb_win_video_ensure";
     fn tb_win_logical_size(mut out: [f32]) -> i32 = "tb_win_logical_size";
     fn tb_win_video_set_rect(visible: i32, x: f32, y: f32, w: f32, h: f32, win_w: f32, win_h: f32) = "tb_win_video_set_rect";
+    fn tb_win_set_layout_mode(watch_open: i32, theater: i32, fs: i32, pip: i32, audio_only: i32) = "tb_win_set_layout_mode";
     fn tb_win_set_fullscreen(on: i32) = "tb_win_set_fullscreen";
+    fn tb_win_set_pip(on: i32) = "tb_win_set_pip";
+    fn tb_win_start_drag() = "tb_win_start_drag";
 }
 
 /// Estado en vivo reportado por mpv via IPC en segundo plano.
@@ -161,6 +170,39 @@ pub fn suggest_take(gen: u64) -> str needs { WinTubo } {
     std.text.from_utf8_lossy(buf.view_range(0, got))
 }
 
+pub fn sb_start(id: str) -> u64 needs { WinTubo } {
+    let b = std.bytes.of_str(id)
+    WinTubo.tb_win_sb_start(b.view_of())
+}
+
+pub fn sb_poll(gen: u64) -> i32 needs { WinTubo } {
+    WinTubo.tb_win_sb_poll(gen)
+}
+
+pub fn sb_take(gen: u64) -> str needs { WinTubo } {
+    let n = WinTubo.tb_win_sb_len(gen)
+    if n == 0u64 {
+        return ""
+    }
+    let buf = std.bytes.Bytes.zeroed(n)
+    let sl = buf.slice_mut(0, n)
+    let got = WinTubo.tb_win_sb_copy(gen, mut sl)
+    if got == 0u64 {
+        return ""
+    }
+    std.text.from_utf8_lossy(buf.view_range(0, got))
+}
+
+pub fn sb_sheet_start(url: str, path: str) -> u64 needs { WinTubo } {
+    let u = std.bytes.of_str(url)
+    let p = std.bytes.of_str(path)
+    WinTubo.tb_win_sb_sheet_start(u.view_of(), p.view_of())
+}
+
+pub fn sb_sheet_poll(gen: u64) -> i32 needs { WinTubo } {
+    WinTubo.tb_win_sb_sheet_poll(gen)
+}
+
 pub fn thumb_clear() needs { WinTubo } {
     WinTubo.tb_win_thumb_clear()
 }
@@ -211,4 +253,22 @@ pub fn video_set_rect(visible: bool, x: f32, y: f32, w: f32, h: f32, win_w: f32,
 
 pub fn set_fullscreen(on: bool) needs { WinTubo } {
     WinTubo.tb_win_set_fullscreen(if on { 1 } else { 0 })
+}
+
+pub fn set_layout_mode(watch_open: bool, theater: bool, fs: bool, pip: bool, audio_only: bool) needs { WinTubo } {
+    WinTubo.tb_win_set_layout_mode(
+        if watch_open { 1 } else { 0 },
+        if theater { 1 } else { 0 },
+        if fs { 1 } else { 0 },
+        if pip { 1 } else { 0 },
+        if audio_only { 1 } else { 0 },
+    )
+}
+
+pub fn set_pip(on: bool) needs { WinTubo } {
+    WinTubo.tb_win_set_pip(if on { 1 } else { 0 })
+}
+
+pub fn start_drag() needs { WinTubo } {
+    WinTubo.tb_win_start_drag()
 }

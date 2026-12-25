@@ -83,6 +83,14 @@ pub enum SideTab {
     Results
 }
 
+@derive(Copy, Eq, std.Show)
+pub enum SettingsPage {
+    Closed
+    Main
+    Quality
+    Speed
+}
+
 pub enum Msg {
     InitFocus
     Resized { w: f32, h: f32 }
@@ -98,6 +106,8 @@ pub enum Msg {
     SearchPoll
     NextPoll
     SuggestPoll
+    SbSpecPoll
+    SbSheetPoll
     SelectTopic { topic: tubo.core.SuggestTopic }
     RefreshSuggestions
     LoadMore
@@ -134,11 +144,30 @@ pub enum Msg {
     PlayerBack
     PlayerFwd
     PlayerSeek { frac: f32 }
+    SeekHover { frac: f32 }
+    SeekLeave
+    SeekDragStart { frac: f32 }
+    SeekDragMove { frac: f32 }
+    SeekDragEnd { frac: f32 }
+    SeekDragCancel
+    VolDragStart { vol: i64 }
+    VolDragMove { vol: i64 }
+    VolDragEnd
     VolumeSet { vol: i64 }
     VolumeUp
     VolumeDown
     ToggleTheater
     ToggleFullscreen
+    TogglePip
+    PipHover { on: bool }
+    PipDrag
+    ToggleSettings
+    SetSettingsPage { page: SettingsPage }
+    SelectQuality { q: tubo.core.Quality }
+    SelectSpeed { pct: i64 }
+    ToggleAudioBoost
+    ToggleLoop
+    ToggleSub
     PlayerStop
     CheckPlayer
     Escape
@@ -166,6 +195,15 @@ pub struct State {
     pub watch_open: bool = false
     pub theater: bool = false
     pub fullscreen: bool = false
+    pub pip: bool = false
+    pub pip_hover: bool = false
+    pub settings_page: SettingsPage = .Closed
+    pub speed_pct: i64 = 100
+    pub audio_boost: bool = true
+    pub loop_video: bool = false
+    pub sub_on: bool = false
+    pub test_settings: bool = false
+    pub test_pip: bool = false
     pub query: str = ""
     pub results: Vec<tubo.core.Video> = []
     pub continuation: str = ""
@@ -204,6 +242,25 @@ pub struct State {
     pub ipc_pipe: str = ""
     pub pipe_seq: u64 = 0
     pub player: tubo.win.PlayerState = tubo.win.PlayerState {}
+    pub volume_pref: i64 = 100
+    pub seek_hover: bool = false
+    pub seek_hover_frac: f32 = 0.0
+    pub seek_dragging: bool = false
+    pub seek_drag_frac: f32 = 0.0
+    pub vol_dragging: bool = false
+    pub sb_loading: bool = false
+    pub sb_gen: u64 = 0
+    pub sb_for_id: str = ""
+    pub sb: Option<tubo.core.Storyboard> = .None
+    pub sb_sheet_loading: bool = false
+    pub sb_sheet_gen: u64 = 0
+    pub sb_sheet_want: i32 = -1
+    pub sb_sheet_loaded: i32 = -1
+    pub sb_sheet_bmp: Option<tubo.thumbs.Bitmap> = .None
+    pub sb_preview_key: str = ""
+    pub sb_preview_img: ui.ImageId = ui.ImageId.none()
+    pub sb_preview_upload: Option<UploadJob> = .None
+    pub test_preview_frac: f32 = -1.0
     pub play_ticks: u32 = 0
     pub progress_saved_tick: u32 = 0
     pub retry_ix: i64 = -1
@@ -241,6 +298,13 @@ pub struct WatchLayout {
 }
 
 pub fn watch_layout(s: State, ww: f32, wh: f32) -> WatchLayout {
+    if s.pip {
+        return WatchLayout {
+            vx: 0.0, vy: 0.0, vw: ww, vh: wh,
+            px: 0.0, pw: ww, ctrl_y: wh - 38.0, info_y: wh,
+            side_x: ww, side_w: 0.0, show_side: false,
+        }
+    }
     if s.fullscreen {
         let vh = (wh - PLAYER_CTRL_H).max(120.0)
         return WatchLayout {
@@ -279,7 +343,7 @@ priv fn field_id() -> ui.Id {
 }
 
 pub fn thumbs_pending(s: State) -> bool {
-    s.thumb_queue.len() > 0u64 || s.uploads.len() > 0u64
+    s.thumb_queue.len() > 0u64 || s.uploads.len() > 0u64 || !(s.sb_preview_upload is .None)
 }
 
 priv fn clone_videos(src: Vec<tubo.core.Video>) -> Vec<tubo.core.Video> {
@@ -336,6 +400,12 @@ priv fn shell(s: State, mut sh: ui.app.Shell<Win, Msg>) {
     }
     if s.suggest_loading {
         sh.every("suggest", std.time.millis(50), Msg.SuggestPoll)
+    }
+    if s.sb_loading {
+        sh.every("sb", std.time.millis(60), Msg.SbSpecPoll)
+    }
+    if s.sb_sheet_loading {
+        sh.every("sbs", std.time.millis(50), Msg.SbSheetPoll)
     }
     if thumbs_pending(s) {
         sh.every("thumbs", std.time.millis(50), Msg.ThumbsTick)
@@ -505,8 +575,6 @@ priv fn draw_header(mut v: ui.View<Msg>, s: State, ww: f32) {
             icons.paint(mut c, 18.0, .Search, theme.text(), 1.6)
         })
     }
-
-    quality_pill(mut v, "hdr-qual", ww - MARGIN - QUAL_W, fy + 3.0, QUAL_W, 32.0, s.quality)
 }
 
 priv fn draw_tab_bar(mut v: ui.View<Msg>, s: State) {
@@ -542,35 +610,88 @@ priv fn draw_tab_bar(mut v: ui.View<Msg>, s: State) {
 }
 
 priv fn draw_seek_bar(mut v: ui.View<Msg>, key: str, x: f32, y: f32, w: f32, s: State) {
-    let frac: f32 = if s.player.duration_ms > 0i64 {
+    let play_frac: f32 = if s.player.duration_ms > 0i64 {
         std.num.clamp(s.player.time_ms.to_f32() / s.player.duration_ms.to_f32(), 0.0, 1.0)
     } else if s.playing_live {
         1.0
     } else {
         0.0
     }
+    let active = s.seek_hover || s.seek_dragging
+    let show_frac = if s.seek_dragging { s.seek_drag_frac } else { play_frac }
+    let bar_h = if active { 5.5 } else { 3.5 }
+    let bar_y = y + 6.0 - bar_h * 0.5
     let track_st = v.style(ui.Style.plain().with_bg(theme.seek_track()))
-    uix.rect_at(mut v, "${key}-bg", x, y + 4.0, w, 3.5, track_st)
-    if frac > 0.0 {
+    uix.rect_at(mut v, "${key}-bg", x, bar_y, w, bar_h, track_st)
+
+    if s.seek_hover && !s.seek_dragging && s.player.duration_ms > 0i64 {
+        let hov_st = v.style(ui.Style.plain().with_bg(theme.white().with_alpha(0.32)))
+        uix.rect_at(mut v, "${key}-hov", x, bar_y, w * std.num.clamp(s.seek_hover_frac, 0.0, 1.0), bar_h, hov_st)
+    }
+    if show_frac > 0.0 {
         let fill_st = v.style(ui.Style.plain().with_bg(theme.yt_red()))
-        uix.rect_at(mut v, "${key}-fill", x, y + 4.0, w * frac, 3.5, fill_st)
-        let dot_x = std.num.clamp(x + w * frac - 6.0, x, x + w - 12.0)
-        uix.canvas_at(mut v, "${key}-dot", dot_x, y - 0.25, 12.0, 12.0, |mut c| {
-            icons.disc(mut c, 6.0, 6.0, 5.5, theme.yt_red())
+        uix.rect_at(mut v, "${key}-fill", x, bar_y, w * show_frac, bar_h, fill_st)
+        let dot_sz = if active { 14.0 } else { 10.0 }
+        let dot_r = if active { 6.5 } else { 4.8 }
+        let dot_x = std.num.clamp(x + w * show_frac - dot_sz * 0.5, x, x + w - dot_sz)
+        uix.canvas_at(mut v, "${key}-dot", dot_x, y + 6.0 - dot_sz * 0.5, dot_sz, dot_sz, |mut c| {
+            icons.disc(mut c, dot_sz * 0.5, dot_sz * 0.5, dot_r, theme.yt_red())
         })
     }
     if s.player.duration_ms > 0i64 {
         let plain = v.style(ui.Style.plain())
-        uix.input_box(mut v, "${key}-hit", x, y - 3.0, w, 16.0, plain, |move e| {
+        let dragging = s.seek_dragging
+        uix.input_box(mut v, "${key}-hit", x, y - 4.0, w, 20.0, plain, |move e| {
+            let f = if w > 1.0 { std.num.clamp(e.x / w, 0.0, 1.0) } else { 0.0 }
             match e.kind {
-                .Down { button: _, clicks: _ } => {
-                    let f = if w > 1.0 { std.num.clamp(e.x / w, 0.0, 1.0) } else { 0.0 }
-                    .Send(Msg.PlayerSeek { frac: f })
+                .Down { button: _, clicks: _ } => .Send(Msg.SeekDragStart { frac: f }),
+                .Move => {
+                    if dragging { .Send(Msg.SeekDragMove { frac: f }) } else { .Send(Msg.SeekHover { frac: f }) }
+                }
+                .Up { button: _ } => {
+                    if dragging { .Send(Msg.SeekDragEnd { frac: f }) } else { .Pass }
+                }
+                .Cancel => .Send(Msg.SeekDragCancel),
+                .Leave => {
+                    if !dragging { .Send(Msg.SeekLeave) } else { .Pass }
                 }
                 _ => .Pass
             }
         })
     }
+}
+
+priv fn draw_seek_preview(mut v: ui.View<Msg>, s: State, wl: WatchLayout) {
+    if !(s.seek_hover || s.seek_dragging) || s.player.duration_ms <= 0i64 {
+        return
+    }
+    let frac = if s.seek_dragging { s.seek_drag_frac } else { s.seek_hover_frac }
+    let f = std.num.clamp(frac, 0.0, 1.0)
+    let box_w = 168.0
+    let box_h = 98.0
+    let cx = wl.px + wl.pw * f
+    let min_x = wl.px + 8.0
+    let max_x = (wl.px + wl.pw - box_w - 8.0).max(min_x)
+    let px = std.num.clamp(cx - box_w * 0.5, min_x, max_x)
+    let py = (wl.ctrl_y - box_h - 24.0).max(wl.vy + 8.0)
+
+    let frame_st = v.style(ui.Style.plain().with_bg(theme.black().with_alpha(0.95)).with_radius(8.0).with_border(1.5, theme.white().with_alpha(0.45)))
+    uix.rect_at(mut v, "sp-box", px, py, box_w, box_h, frame_st)
+
+    if !s.sb_preview_img.is_none() {
+        uix.image_at(mut v, "sp-img", px + 4.0, py + 4.0, 160.0, 90.0, s.sb_preview_img)
+    } else {
+        draw_thumb(mut v, s, "sp-fb", s.playing_id, px + 4.0, py + 4.0, 160.0, 90.0, "", false, 0i64, 0i64)
+    }
+
+    let pos_secs = ((s.player.duration_ms.to_f32() * f) / 1000.0).to_i64()
+    let ttxt = tubo.core.format_time(pos_secs)
+    let tw = v.measure_text(ttxt, ui.Font.sized(11.5, ui.FACE_SEMIBOLD)) + 14.0
+    let tx = px + (box_w - tw) * 0.5
+    let ty = py + box_h + 3.0
+    let tbg = v.style(ui.Style.plain().with_bg(theme.black().with_alpha(0.88)).with_radius(4.0))
+    uix.rect_at(mut v, "sp-tbg", tx, ty, tw, 18.0, tbg)
+    uix.text_center_at(mut v, "sp-tt", tx + tw * 0.5, ty + 9.0, tw, ttxt, 11.5, ui.FACE_SEMIBOLD, theme.white())
 }
 
 priv fn draw_player_controls(mut v: ui.View<Msg>, s: State, wl: WatchLayout) {
@@ -616,10 +737,14 @@ priv fn draw_player_controls(mut v: ui.View<Msg>, s: State, wl: WatchLayout) {
     icon_btn(mut v, "pc-mute", lx, by, 32.0, v_ic, theme.text(), 1.5, Msg.PlayerMute)
     lx += 34.0
 
-    let sl_w = 64.0
-    let vfrac: f32 = if s.player.muted { 0.0 } else { std.num.clamp(s.player.volume.to_f32() / 100.0, 0.0, 1.0) }
+    let sl_w = 76.0
+    let disp_vol = if s.player.muted { 0i64 } else { s.volume_pref }
+    let vfrac: f32 = std.num.clamp(disp_vol.to_f32() / 150.0, 0.0, 1.0)
     let vt = v.style(ui.Style.plain().with_bg(theme.seek_track()).with_radius(2.0))
     uix.rect_at(mut v, "pc-vol-bg", lx, cy - 1.75, sl_w, 3.5, vt)
+    // Marca sutil en 100% (2/3 del recorrido 0..150%)
+    let mk_st = v.style(ui.Style.plain().with_bg(theme.white().with_alpha(0.35)))
+    uix.rect_at(mut v, "pc-vol-100", lx + sl_w * 0.6667, cy - 4.0, 1.0, 8.0, mk_st)
     if vfrac > 0.0 {
         let vf = v.style(ui.Style.plain().with_bg(theme.white()).with_radius(2.0))
         uix.rect_at(mut v, "pc-vol-fill", lx, cy - 1.75, sl_w * vfrac, 3.5, vf)
@@ -628,16 +753,20 @@ priv fn draw_player_controls(mut v: ui.View<Msg>, s: State, wl: WatchLayout) {
     uix.canvas_at(mut v, "pc-vol-dot", vdot, cy - 5.0, 10.0, 10.0, |mut c| {
         icons.disc(mut c, 5.0, 5.0, 4.5, theme.white())
     })
+    let vdrag = s.vol_dragging
     uix.input_box(mut v, "pc-vol-hit", lx, cy - 10.0, sl_w, 20.0, plain, |move e| {
+        let pct = (std.num.clamp(e.x / sl_w, 0.0, 1.0) * 150.0).to_i64()
         match e.kind {
-            .Down { button: _, clicks: _ } => {
-                let pct = (std.num.clamp(e.x / sl_w, 0.0, 1.0) * 100.0).to_i64()
-                .Send(Msg.VolumeSet { vol: pct })
-            }
+            .Down { button: _, clicks: _ } => .Send(Msg.VolDragStart { vol: pct }),
+            .Move => { if vdrag { .Send(Msg.VolDragMove { vol: pct }) } else { .Pass } },
+            .Up { button: _ } => { if vdrag { .Send(Msg.VolDragEnd) } else { .Pass } },
+            .Cancel => { if vdrag { .Send(Msg.VolDragEnd) } else { .Pass } },
             _ => .Pass
         }
     })
-    lx += sl_w + 14.0
+    lx += sl_w + 6.0
+    uix.text_left_center(mut v, "pc-vol-lbl", lx, cy, 38.0, "${disp_vol}%", 10.5, ui.FACE_REGULAR, theme.muted())
+    lx += 40.0
 
     if s.playing_live {
         uix.canvas_at(mut v, "pc-live-dot", lx, cy - 4.0, 8.0, 8.0, |mut c| {
@@ -645,8 +774,13 @@ priv fn draw_player_controls(mut v: ui.View<Msg>, s: State, wl: WatchLayout) {
         })
         uix.text_left_center(mut v, "pc-live-t", lx + 12.0, cy, 70.0, "EN VIVO", 11.5, ui.FACE_SEMIBOLD, theme.text())
     } else {
+        let cur_ms = if s.seek_dragging && s.player.duration_ms > 0i64 {
+            (s.player.duration_ms.to_f32() * s.seek_drag_frac).to_i64()
+        } else {
+            s.player.time_ms
+        }
         let ttxt = if s.player.duration_ms > 0i64 {
-            "${tubo.core.format_time(s.player.time_ms / 1000i64)} / ${tubo.core.format_time(s.player.duration_ms / 1000i64)}"
+            "${tubo.core.format_time(cur_ms / 1000i64)} / ${tubo.core.format_time(s.player.duration_ms / 1000i64)}"
         } else if s.player.connected {
             tubo.core.format_time(s.player.time_ms / 1000i64)
         } else {
@@ -663,10 +797,163 @@ priv fn draw_player_controls(mut v: ui.View<Msg>, s: State, wl: WatchLayout) {
     icon_btn(mut v, "pc-fs", rx, by, 32.0, fs_ic, theme.text(), 1.6, Msg.ToggleFullscreen)
     if !s.fullscreen {
         rx -= 34.0
+        icon_btn(mut v, "pc-pip", rx, by, 32.0, .Pip, theme.text(), 1.5, Msg.TogglePip)
+        rx -= 34.0
         icon_btn(mut v, "pc-th", rx, by, 32.0, .Theater, if s.theater { theme.yt_red() } else { theme.text() }, 1.6, Msg.ToggleTheater)
     }
-    rx -= 62.0
-    quality_pill(mut v, "pc-qual", rx, cy - 12.0, 56.0, 24.0, s.quality)
+    rx -= 34.0
+    let set_open = !(s.settings_page is .Closed)
+    icon_btn(mut v, "pc-set", rx, by, 32.0, .Settings, if set_open { theme.yt_red() } else { theme.text() }, 1.5, Msg.ToggleSettings)
+    if tubo.core.Quality.is_hd(s.quality) && !set_open {
+        let hd_st = v.style(ui.Style.plain().with_bg(theme.yt_red()).with_radius(2.5))
+        uix.rect_at(mut v, "pc-hd-bg", rx + 17.0, by + 2.0, 14.0, 9.5, hd_st)
+        uix.text_center_at(mut v, "pc-hd-t", rx + 24.0, by + 6.75, 14.0, "HD", 6.5, ui.FACE_SEMIBOLD, theme.white())
+    }
+}
+
+priv fn settings_row(mut v: ui.View<Msg>, key: str, x: f32, y: f32, w: f32, label: str, value: str, has_arrow: bool, active: bool, move msg: Msg) {
+    let h = 34.0
+    let plain = v.style(ui.Style.plain())
+    uix.box_at(mut v, key, x, y, w, h, plain, |mut _v| ())
+    v.on_click(move msg)
+    if v.is_hovered(v.last_id()) {
+        let hst = v.style(ui.Style.plain().with_bg(theme.hover()).with_radius(6.0))
+        uix.rect_at(mut v, "${key}-bg", x + 4.0, y + 1.0, w - 8.0, h - 2.0, hst)
+    }
+    if active {
+        uix.canvas_at(mut v, "${key}-chk", x + 12.0, y + 10.0, 14.0, 14.0, |mut c| {
+            icons.paint(mut c, 14.0, .Check, theme.white(), 1.7)
+        })
+    }
+    let lx = if active { x + 32.0 } else { x + 14.0 }
+    uix.text_left_center(mut v, "${key}-l", lx, y + h * 0.5, w - 110.0, label, 12.0, ui.FACE_SEMIBOLD, theme.text())
+    if value.len() > 0u64 {
+        let vx = if has_arrow { x + w - 26.0 } else { x + w - 14.0 }
+        uix.text_right_center(mut v, "${key}-v", vx, y + h * 0.5, 84.0, value, 11.5, ui.FACE_REGULAR, theme.text2())
+    }
+    if has_arrow {
+        uix.canvas_at(mut v, "${key}-ar", x + w - 20.0, y + 11.0, 12.0, 12.0, |mut c| {
+            icons.paint(mut c, 12.0, .ChevronRight, theme.text2(), 1.6)
+        })
+    }
+}
+
+priv fn draw_settings_menu(mut v: ui.View<Msg>, s: State, wl: WatchLayout) {
+    if s.settings_page is .Closed {
+        return
+    }
+    let mw = 248.0
+    let mx = (wl.px + wl.pw - mw - 12.0).max(wl.px + 8.0)
+    match s.settings_page {
+        .Main => {
+            let mh = 5.0 * 34.0 + 12.0
+            let my = (wl.ctrl_y - mh - 10.0).max(wl.vy + 8.0)
+            let bg = v.style(ui.Style.plain().with_bg(ui.Color.srgb(0x14, 0x14, 0x14, 0.96)).with_radius(10.0).with_border(1.0, theme.border()))
+            uix.rect_at(mut v, "sm-bg", mx, my, mw, mh, bg)
+            let y = my + 6.0
+            settings_row(mut v, "sm-spd", mx, y, mw, "Velocidad", tubo.core.format_speed(s.speed_pct), true, false, Msg.SetSettingsPage { page: .Speed })
+            y += 34.0
+            settings_row(mut v, "sm-qual", mx, y, mw, "Calidad", tubo.core.Quality.label(s.quality), true, false, Msg.SetSettingsPage { page: .Quality })
+            y += 34.0
+            settings_row(mut v, "sm-sub", mx, y, mw, "Subtítulos (CC)", if s.sub_on { "Sí" } else { "No" }, false, false, Msg.ToggleSub)
+            y += 34.0
+            settings_row(mut v, "sm-boost", mx, y, mw, "Audio reforzado (+6 dB)", if s.audio_boost { "Sí" } else { "No" }, false, false, Msg.ToggleAudioBoost)
+            y += 34.0
+            settings_row(mut v, "sm-loop", mx, y, mw, "Repetir video", if s.loop_video { "Sí" } else { "No" }, false, false, Msg.ToggleLoop)
+        }
+        .Quality => {
+            let qs = tubo.core.Quality.all()
+            let mh = 36.0 + qs.len().to_f32() * 34.0 + 10.0
+            let my = (wl.ctrl_y - mh - 10.0).max(wl.vy + 8.0)
+            let bg = v.style(ui.Style.plain().with_bg(ui.Color.srgb(0x14, 0x14, 0x14, 0.96)).with_radius(10.0).with_border(1.0, theme.border()))
+            uix.rect_at(mut v, "sm-bg", mx, my, mw, mh, bg)
+            let plain = v.style(ui.Style.plain())
+            uix.box_at(mut v, "sm-back", mx, my + 2.0, mw, 32.0, plain, |mut _v| ())
+            v.on_click(Msg.SetSettingsPage { page: .Main })
+            uix.canvas_at(mut v, "sm-back-ic", mx + 12.0, my + 12.0, 12.0, 12.0, |mut c| {
+                icons.paint(mut c, 12.0, .ChevronLeft, theme.text(), 1.7)
+            })
+            uix.text_left_center(mut v, "sm-back-t", mx + 30.0, my + 18.0, mw - 40.0, "Calidad", 12.5, ui.FACE_SEMIBOLD, theme.text())
+            let sep = v.style(ui.Style.plain().with_bg(theme.border()))
+            uix.rect_at(mut v, "sm-sep", mx + 10.0, my + 35.0, mw - 20.0, 1.0, sep)
+            let y = my + 38.0
+            for i in 0u64..qs.len() {
+                let q = qs[i]
+                let tag = if tubo.core.Quality.is_hd(q) { "HD" } else { "" }
+                settings_row(mut v, "sm-q-${i}", mx, y, mw, tubo.core.Quality.label(q), tag, false, s.quality == q, Msg.SelectQuality { q: q })
+                y += 34.0
+            }
+        }
+        .Speed => {
+            let opts = tubo.core.speed_options()
+            let mh = 36.0 + opts.len().to_f32() * 34.0 + 10.0
+            let my = (wl.ctrl_y - mh - 10.0).max(wl.vy + 8.0)
+            let bg = v.style(ui.Style.plain().with_bg(ui.Color.srgb(0x14, 0x14, 0x14, 0.96)).with_radius(10.0).with_border(1.0, theme.border()))
+            uix.rect_at(mut v, "sm-bg", mx, my, mw, mh, bg)
+            let plain = v.style(ui.Style.plain())
+            uix.box_at(mut v, "sm-back", mx, my + 2.0, mw, 32.0, plain, |mut _v| ())
+            v.on_click(Msg.SetSettingsPage { page: .Main })
+            uix.canvas_at(mut v, "sm-back-ic", mx + 12.0, my + 12.0, 12.0, 12.0, |mut c| {
+                icons.paint(mut c, 12.0, .ChevronLeft, theme.text(), 1.7)
+            })
+            uix.text_left_center(mut v, "sm-back-t", mx + 30.0, my + 18.0, mw - 40.0, "Velocidad", 12.5, ui.FACE_SEMIBOLD, theme.text())
+            let sep = v.style(ui.Style.plain().with_bg(theme.border()))
+            uix.rect_at(mut v, "sm-sep", mx + 10.0, my + 35.0, mw - 20.0, 1.0, sep)
+            let y = my + 38.0
+            for i in 0u64..opts.len() {
+                let pct = opts[i]
+                settings_row(mut v, "sm-sp-${i}", mx, y, mw, tubo.core.format_speed(pct), "", false, s.speed_pct == pct, Msg.SelectSpeed { pct: pct })
+                y += 34.0
+            }
+        }
+        .Closed => ()
+    }
+}
+
+priv fn draw_pip_view(mut v: ui.View<Msg>, s: State, ww: f32, wh: f32) {
+    let plain = v.style(ui.Style.plain())
+    uix.input_box(mut v, "pip-hit", 0.0, 0.0, ww, wh, plain, |move e| {
+        match e.kind {
+            .Move => .Send(Msg.PipHover { on: true }),
+            .Leave => .Send(Msg.PipHover { on: false }),
+            .Down { button: _, clicks } => {
+                if clicks >= 2u32 { .Send(Msg.TogglePip) } else { .Send(Msg.PipDrag) }
+            }
+            _ => .Pass
+        }
+    })
+    if s.playing_audio {
+        let abg = v.style(ui.Style.plain().with_bg(theme.bar()))
+        uix.rect_at(mut v, "pip-aud", 0.0, 0.0, ww, wh, abg)
+        draw_thumb(mut v, s, "pip-aud-img", s.playing_id, 0.0, 0.0, ww, wh, "", s.playing_live, 0i64, 0i64)
+    } else if !s.player.connected {
+        draw_thumb(mut v, s, "pip-load-img", s.playing_id, 0.0, 0.0, ww, wh, "", false, 0i64, 0i64)
+    }
+    if s.pip_hover {
+        let top_bg = v.style(ui.Style.plain().with_bg(theme.black().with_alpha(0.55)).with_radius(16.0))
+        uix.rect_at(mut v, "pip-top-bg", ww - 72.0, 8.0, 64.0, 32.0, top_bg)
+        icon_btn(mut v, "pip-exit", ww - 68.0, 10.0, 28.0, .ExitPip, theme.white(), 1.5, Msg.TogglePip)
+        icon_btn(mut v, "pip-close", ww - 38.0, 10.0, 28.0, .Close, theme.white(), 1.5, Msg.PlayerStop)
+
+        let by = wh - 38.0
+        let bot_bg = v.style(ui.Style.plain().with_bg(theme.black().with_alpha(0.72)))
+        uix.rect_at(mut v, "pip-bot-bg", 0.0, by, ww, 38.0, bot_bg)
+        let wl = watch_layout(s, ww, wh)
+        draw_seek_bar(mut v, "pip-seek", 0.0, by - 4.0, ww, s)
+        let cy = by + 22.0
+        let pp_ic = if s.player.paused { icons.Icon.Play } else { icons.Icon.Pause }
+        icon_btn(mut v, "pip-pp", 6.0, cy - 14.0, 28.0, pp_ic, theme.white(), 1.7, Msg.PlayerPause)
+        icon_btn(mut v, "pip-next", 36.0, cy - 14.0, 28.0, .Next, theme.white(), 1.6, Msg.PlayNext)
+        let v_ic = if s.player.muted { icons.Icon.VolMute } else { icons.Icon.VolOn }
+        icon_btn(mut v, "pip-mute", 66.0, cy - 14.0, 28.0, v_ic, theme.white(), 1.5, Msg.PlayerMute)
+        let ttxt = if s.player.duration_ms > 0i64 {
+            "${tubo.core.format_time(s.player.time_ms / 1000i64)} / ${tubo.core.format_time(s.player.duration_ms / 1000i64)}"
+        } else {
+            ""
+        }
+        uix.text_right_center(mut v, "pip-time", ww - 10.0, cy, 110.0, ttxt, 10.5, ui.FACE_SEMIBOLD, theme.white())
+        let _ = wl
+    }
 }
 
 priv fn draw_watch_info(mut v: ui.View<Msg>, s: State, wl: WatchLayout) {
@@ -825,10 +1112,17 @@ priv fn draw_watch_view(mut v: ui.View<Msg>, s: State, ww: f32, wh: f32) {
     let wl = watch_layout(s, ww, wh)
 
     let plain = v.style(ui.Style.plain())
+    let set_open = !(s.settings_page is .Closed)
     uix.input_box(mut v, "vid-hit", wl.vx, wl.vy, wl.vw, wl.vh, plain, |move e| {
         match e.kind {
             .Down { button: _, clicks } => {
-                if clicks >= 2u32 { .Send(Msg.ToggleFullscreen) } else { .Send(Msg.PlayerPause) }
+                if set_open {
+                    .Send(Msg.SetSettingsPage { page: .Closed })
+                } else if clicks >= 2u32 {
+                    .Send(Msg.ToggleFullscreen)
+                } else {
+                    .Send(Msg.PlayerPause)
+                }
             }
             _ => .Pass
         }
@@ -842,12 +1136,17 @@ priv fn draw_watch_view(mut v: ui.View<Msg>, s: State, ww: f32, wh: f32) {
         draw_thumb(mut v, s, "aud-img", s.playing_id, wl.vx + (wl.vw - tw) * 0.5, wl.vy + (wl.vh - th) * 0.5 - 12.0, tw, th, "", s.playing_live, 0i64, 0i64)
         uix.text_center_at(mut v, "aud-lbl", wl.vx + wl.vw * 0.5, wl.vy + wl.vh - 28.0, wl.vw, "Modo Solo Audio", 13.0, ui.FACE_SEMIBOLD, theme.audio_text())
     } else if !s.player.connected {
-        let bbg = v.style(ui.Style.plain().with_bg(theme.black().with_alpha(0.65)))
+        let tw = (wl.vw * 0.55).min(480.0)
+        let th = tw * 9.0 / 16.0
+        draw_thumb(mut v, s, "vid-load-img", s.playing_id, wl.vx + (wl.vw - tw) * 0.5, wl.vy + (wl.vh - th) * 0.5, tw, th, "", false, 0i64, 0i64)
+        let bbg = v.style(ui.Style.plain().with_bg(theme.black().with_alpha(0.55)))
         uix.rect_at(mut v, "vid-load", wl.vx, wl.vy, wl.vw, wl.vh, bbg)
         uix.text_center_at(mut v, "vid-load-t", wl.vx + wl.vw * 0.5, wl.vy + wl.vh * 0.5, wl.vw, "Cargando video…", 15.0, ui.FACE_SEMIBOLD, theme.text())
     }
 
     draw_player_controls(mut v, s, wl)
+    draw_seek_preview(mut v, s, wl)
+    draw_settings_menu(mut v, s, wl)
     if !s.fullscreen {
         draw_watch_info(mut v, s, wl)
         if wl.show_side {
@@ -1375,10 +1674,12 @@ priv fn draw(_w: Win, s: State, mut v: ui.View<Msg>) {
         v.key(ui.KeyIn.PageDown, ui.Mods {}, Msg.PageNext)
         v.key(ui.KeyIn.PageUp, ui.Mods {}, Msg.PagePrev)
 
-        if !s.fullscreen {
+        if !s.fullscreen && !s.pip {
             draw_header(mut v, s, ww)
         }
-        if s.watch_open {
+        if s.pip && s.watch_open {
+            draw_pip_view(mut v, s, ww, wh)
+        } else if s.watch_open {
             draw_watch_view(mut v, s, ww, wh)
         } else {
             draw_home_view(mut v, s, ww, wh)
@@ -1464,7 +1765,62 @@ priv fn ensure_history(mut s: State) needs { std.sys.Fs, std.sys.Env } {
     if s.history_loaded { return }
     s.history = tubo.yt.load_history()
     s.quality = tubo.core.Quality.from_code(s.history.quality)
+    let v = s.history.volume
+    s.volume_pref = if v < 0i64 { 0i64 } else if v > 150i64 { 150i64 } else { v }
+    s.audio_boost = s.history.audio_boost
+    let spd = s.history.speed_pct
+    s.speed_pct = if spd < 25i64 || spd > 200i64 { 100i64 } else { spd }
+    match std.sys.Env.var("TUBO_TEST_PREVIEW") {
+        .Some(tp) => {
+            let trimmed = std.text.trim(tp)
+            if trimmed.len() > 0u64 {
+                let pf = try { std.num.parse_f64(trimmed)? } catch { std.Malformed { .. } => -1.0 }
+                if pf >= 0.0 && pf <= 1.0 {
+                    s.test_preview_frac = pf.to_f32()
+                }
+            }
+        }
+        .None => ()
+    }
+    match std.sys.Env.var("TUBO_TEST_SETTINGS") {
+        .Some(ts) => { if std.text.trim(ts) == "1" { s.test_settings = true } }
+        .None => ()
+    }
+    match std.sys.Env.var("TUBO_TEST_PIP") {
+        .Some(tp) => { if std.text.trim(tp) == "1" { s.test_pip = true } }
+        .None => ()
+    }
     s.history_loaded = true
+}
+
+priv fn sync_video_now(s: State) needs { tubo.win.WinTubo } {
+    if !(std.os.target() is .Windows) { return }
+    let vis = s.watch_open && s.mpv_pid != 0u32 && !s.playing_audio
+    tubo.win.set_layout_mode(s.watch_open, s.theater, s.fullscreen, s.pip, s.playing_audio)
+    if vis {
+        let wl = watch_layout(s, s.win_w, s.win_h)
+        tubo.win.video_set_rect(true, wl.vx, wl.vy, wl.vw, wl.vh, s.win_w, s.win_h)
+    } else {
+        tubo.win.video_set_rect(false, 0.0, 0.0, 1.0, 1.0, s.win_w, s.win_h)
+    }
+}
+
+priv fn set_pip_state(mut s: State, on: bool) needs { tubo.win.WinTubo } {
+    if s.pip == on { return }
+    if on && s.fullscreen {
+        s.fullscreen = false
+    }
+    s.pip = on
+    s.pip_hover = false
+    if on {
+        s.settings_page = .Closed
+        s.seek_hover = false
+        s.seek_dragging = false
+    }
+    if std.os.target() is .Windows {
+        tubo.win.set_pip(on)
+    }
+    sync_video_now(s)
 }
 
 priv fn persist_history(s: State) needs { std.sys.Fs, std.sys.Env } {
@@ -1493,13 +1849,16 @@ priv fn set_fullscreen_state(mut s: State, on: bool) needs { tubo.win.WinTubo } 
 
 priv fn stop_mpv(mut s: State) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, tubo.win.WinTubo } {
     save_current_progress(mut s)
+    set_pip_state(mut s, false)
     set_fullscreen_state(mut s, false)
+    s.settings_page = .Closed
     let pid = s.mpv_pid
     let pipe = s.ipc_pipe.clone()
     s.mpv_pid = 0
     s.ipc_pipe = ""
     s.player = tubo.win.PlayerState {}
     s.watch_open = false
+    sync_video_now(s)
     tubo.yt.stop(pid, pipe)
 }
 
@@ -1707,17 +2066,187 @@ priv fn poll_suggest(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Proc
     }
 }
 
+// ---- storyboard (vista previa en barra de progreso) ------------------------
+
+priv fn reset_storyboard(mut s: State) {
+    s.sb_loading = false
+    s.sb_for_id = ""
+    s.sb = .None
+    s.sb_sheet_loading = false
+    s.sb_sheet_want = -1
+    s.sb_sheet_loaded = -1
+    s.sb_sheet_bmp = .None
+    s.sb_preview_key = ""
+    s.sb_preview_upload = .None
+    if !s.sb_preview_img.is_none() {
+        s.releases.push(s.sb_preview_img)
+        s.sb_preview_img = ui.ImageId.none()
+    }
+    s.seek_hover = false
+    s.seek_dragging = false
+}
+
+priv fn sb_sheet_path(video_id: str, sheet: u32) -> str needs { std.sys.Env } {
+    std.path.join_in(std.path.host_flavor(), tubo.yt.thumb_dir(), "sb_${video_id}_${sheet}.jpg")
+}
+
+priv fn request_sb_sheet(mut s: State, sb: tubo.core.Storyboard, sheet: u32) needs { std.sys.Env, tubo.win.WinTubo } {
+    if !(std.os.target() is .Windows) || s.sb_for_id.len() == 0u64 {
+        return
+    }
+    let sh_i = sheet.to_i32()
+    if s.sb_sheet_loaded == sh_i {
+        return
+    }
+    if s.sb_sheet_loading && s.sb_sheet_want == sh_i {
+        return
+    }
+    let url = sb.sheet_url(sheet)
+    let path = sb_sheet_path(s.sb_for_id.clone(), sheet)
+    s.sb_sheet_want = sh_i
+    s.sb_sheet_loading = true
+    s.sb_sheet_gen = tubo.win.sb_sheet_start(url, path)
+}
+
+priv fn load_sb_sheet_file(mut s: State, sheet: i32) needs { std.sys.Fs, std.sys.Env } {
+    if sheet < 0 || s.sb_for_id.len() == 0u64 {
+        return
+    }
+    let path = sb_sheet_path(s.sb_for_id.clone(), sheet.to_u32())
+    let bytes: Vec<u8> = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return }
+    match tubo.thumbs.decode_raw(bytes) {
+        .Some(bmp) => {
+            s.sb_sheet_bmp = .Some(bmp)
+            s.sb_sheet_loaded = sheet
+        }
+        .None => ()
+    }
+}
+
+priv fn update_seek_preview(mut s: State, frac: f32) needs { std.sys.Fs, std.sys.Env, tubo.win.WinTubo } {
+    if s.player.duration_ms <= 0i64 {
+        return
+    }
+    let sb = match s.sb {
+        .Some(x) => tubo.core.Storyboard {
+            base_url: x.base_url.clone()
+            level: x.level
+            tile_w: x.tile_w
+            tile_h: x.tile_h
+            count: x.count
+            cols: x.cols
+            rows: x.rows
+            interval_ms: x.interval_ms
+            name_tmpl: x.name_tmpl.clone()
+            sigh: x.sigh.clone()
+        }
+        .None => return
+    }
+    let f = std.num.clamp(frac, 0.0, 1.0)
+    let pos_ms = (s.player.duration_ms.to_f32() * f).to_i64()
+    let frame = match sb.frame_for(pos_ms, s.player.duration_ms) {
+        .Some(fr) => fr
+        .None => return
+    }
+    let pkey = "${s.sb_for_id}:${frame.sheet}:${frame.row}:${frame.col}"
+    if pkey == s.sb_preview_key {
+        return
+    }
+    if s.sb_sheet_loaded != frame.sheet.to_i32() {
+        request_sb_sheet(mut s, sb, frame.sheet)
+        return
+    }
+    let sheet_copy = match s.sb_sheet_bmp {
+        .Some(bmp) => tubo.thumbs.Bitmap { w: bmp.w, h: bmp.h, rgba: bmp.rgba.clone() }
+        .None => return
+    }
+    let x = frame.col * sb.tile_w
+    let y = frame.row * sb.tile_h
+    match tubo.thumbs.crop_tile(sheet_copy, x, y, sb.tile_w, sb.tile_h) {
+        .Some(tile) => {
+            s.sb_preview_key = pkey.clone()
+            s.sb_preview_upload = .Some(UploadJob { id: pkey, w: tile.w.to_u64(), h: tile.h.to_u64(), rgba: tile.rgba })
+        }
+        .None => ()
+    }
+}
+
+priv fn begin_sb_fetch(mut s: State, video_id: str) needs { tubo.win.WinTubo } {
+    reset_storyboard(mut s)
+    if !(std.os.target() is .Windows) || !tubo.core.is_valid_video_id(video_id) {
+        return
+    }
+    s.sb_for_id = video_id.clone()
+    s.sb_loading = true
+    s.sb_gen = tubo.win.sb_start(video_id)
+}
+
+priv fn poll_sb_spec(mut s: State) needs { std.sys.Fs, std.sys.Env, tubo.win.WinTubo } {
+    if !s.sb_loading || !(std.os.target() is .Windows) { return }
+    let st = tubo.win.sb_poll(s.sb_gen)
+    if st == 0 { return }
+    s.sb_loading = false
+    if st != 1 { return }
+    let raw = tubo.win.sb_take(s.sb_gen)
+    if raw.len() == 0u64 { return }
+    match tubo.core.parse_storyboard_spec(raw) {
+        .Some(sb) => {
+            let first = tubo.core.Storyboard {
+                base_url: sb.base_url.clone()
+                level: sb.level
+                tile_w: sb.tile_w
+                tile_h: sb.tile_h
+                count: sb.count
+                cols: sb.cols
+                rows: sb.rows
+                interval_ms: sb.interval_ms
+                name_tmpl: sb.name_tmpl.clone()
+                sigh: sb.sigh.clone()
+            }
+            s.sb = .Some(sb)
+            request_sb_sheet(mut s, first, 0u32)
+            if s.seek_hover || s.seek_dragging {
+                let f = if s.seek_dragging { s.seek_drag_frac } else { s.seek_hover_frac }
+                update_seek_preview(mut s, f)
+            }
+        }
+        .None => ()
+    }
+}
+
+priv fn poll_sb_sheet(mut s: State) needs { std.sys.Fs, std.sys.Env, tubo.win.WinTubo } {
+    if !s.sb_sheet_loading || !(std.os.target() is .Windows) { return }
+    let st = tubo.win.sb_sheet_poll(s.sb_sheet_gen)
+    if st == 0 { return }
+    s.sb_sheet_loading = false
+    if st != 1 { return }
+    let sh = s.sb_sheet_want
+    load_sb_sheet_file(mut s, sh)
+    if s.seek_hover || s.seek_dragging {
+        let f = if s.seek_dragging { s.seek_drag_frac } else { s.seek_hover_frac }
+        update_seek_preview(mut s, f)
+    }
+}
+
 // ---- reproduccion ----------------------------------------------------------
 
-priv fn launch_video(mut s: State, v: tubo.core.Video, src: PlaySource, retry_ix: i64) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, tubo.win.WinTubo } {
+priv fn launch_video_at(mut s: State, v: tubo.core.Video, src: PlaySource, retry_ix: i64, start_override: i64) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, tubo.win.WinTubo } {
     ensure_tools(mut s)
     ensure_history(mut s)
-    save_current_progress(mut s)
+    if start_override < 0i64 {
+        save_current_progress(mut s)
+    }
 
     let want_audio = s.quality is .Audio
     let url = tubo.core.watch_url(v.id)
     let fmt = tubo.core.ytdl_format(s.quality, s.tools.ffmpeg.len() > 0)
-    let start_secs = if v.live { 0i64 } else { s.history.resume_for(v.id) }
+    let start_secs = if v.live {
+        0i64
+    } else if start_override >= 0i64 {
+        start_override
+    } else {
+        s.history.resume_for(v.id)
+    }
 
     s.watch_open = true
     s.play_source = src
@@ -1732,15 +2261,17 @@ priv fn launch_video(mut s: State, v: tubo.core.Video, src: PlaySource, retry_ix
 
     ensure_thumb(mut s, v.id.clone())
     begin_next_fetch(mut s, v.id.clone())
+    begin_sb_fetch(mut s, v.id.clone())
 
     if s.mpv_pid != 0u32 && s.playing_audio == want_audio && tubo.yt.process_alive(s.mpv_pid) {
         if tubo.yt.switch_video(s.ipc_pipe.clone(), url.clone(), v.title.clone(), fmt.clone(), start_secs) {
             s.play_ticks = 0
             s.retry_ix = retry_ix
-            s.player = tubo.win.PlayerState { connected: true, paused: false, time_ms: start_secs * 1000i64, duration_ms: 0i64, volume: s.player.volume, muted: s.player.muted }
+            s.player = tubo.win.PlayerState { connected: true, paused: false, time_ms: start_secs * 1000i64, duration_ms: 0i64, volume: s.volume_pref, muted: s.player.muted }
             s.status_err = false
             s.history.add_video(v)
             persist_history(s)
+            sync_video_now(s)
             return
         }
     }
@@ -1764,7 +2295,7 @@ priv fn launch_video(mut s: State, v: tubo.core.Video, src: PlaySource, retry_ix
 
     s.pipe_seq += 1u64
     let pipe = "tubo-mpv-${s.pipe_seq}"
-    let res = tubo.yt.play(s.tools.mpv.clone(), s.tools.ytdlp.clone(), s.tools.ffmpeg.clone(), url, v.title.clone(), pipe.clone(), s.quality, wid, start_secs)
+    let res = tubo.yt.play(s.tools.mpv.clone(), s.tools.ytdlp.clone(), s.tools.ffmpeg.clone(), url, v.title.clone(), pipe.clone(), s.quality, wid, start_secs, s.volume_pref, s.audio_boost, s.speed_pct)
     match res {
         .Ok(pid) => {
             s.mpv_pid = pid
@@ -1779,6 +2310,15 @@ priv fn launch_video(mut s: State, v: tubo.core.Video, src: PlaySource, retry_ix
             }
             s.history.add_video(v)
             persist_history(s)
+            sync_video_now(s)
+            if s.test_settings {
+                s.test_settings = false
+                s.settings_page = .Main
+            }
+            if s.test_pip {
+                s.test_pip = false
+                set_pip_state(mut s, true)
+            }
         }
         .Err(e) => {
             s.status = e
@@ -1786,6 +2326,10 @@ priv fn launch_video(mut s: State, v: tubo.core.Video, src: PlaySource, retry_ix
             s.watch_open = false
         }
     }
+}
+
+priv fn launch_video(mut s: State, v: tubo.core.Video, src: PlaySource, retry_ix: i64) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, tubo.win.WinTubo } {
+    launch_video_at(mut s, v, src, retry_ix, -1i64)
 }
 
 priv fn start_play(mut s: State, ix: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, tubo.win.WinTubo } {
@@ -2073,6 +2617,8 @@ priv fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.
         .SearchPoll => poll_search(mut s)
         .NextPoll => poll_next(mut s)
         .SuggestPoll => poll_suggest(mut s)
+        .SbSpecPoll => poll_sb_spec(mut s)
+        .SbSheetPoll => poll_sb_sheet(mut s)
         .SelectTopic { topic } => {
             s.scroll = 0.0
             begin_suggest(mut s, topic, false)
@@ -2228,26 +2774,187 @@ priv fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.
         .PlayerFwd => ipc(s, tubo.yt.cmd_seek(10))
         .PlayerSeek { frac } => {
             if s.player.duration_ms > 0i64 {
-                let target_s = (s.player.duration_ms.to_f32() * frac / 1000.0).to_i64()
-                ipc(s, tubo.yt.cmd_seek_abs(target_s))
+                let f = std.num.clamp(frac, 0.0, 1.0)
+                let target_s = (s.player.duration_ms.to_f32() * f / 1000.0).to_i64()
+                s.player.time_ms = target_s * 1000i64
+                ipc(s, tubo.yt.cmd_seek_exact(target_s))
             }
         }
-        .VolumeSet { vol } => {
-            let clamped = if vol < 0i64 { 0i64 } else if vol > 100i64 { 100i64 } else { vol }
+        .SeekHover { frac } => {
+            let f = std.num.clamp(frac, 0.0, 1.0)
+            s.seek_hover = true
+            s.seek_hover_frac = f
+            update_seek_preview(mut s, f)
+        }
+        .SeekLeave => {
+            if !s.seek_dragging {
+                s.seek_hover = false
+            }
+        }
+        .SeekDragStart { frac } => {
+            let f = std.num.clamp(frac, 0.0, 1.0)
+            s.seek_dragging = true
+            s.seek_hover = true
+            s.seek_drag_frac = f
+            s.seek_hover_frac = f
+            update_seek_preview(mut s, f)
+        }
+        .SeekDragMove { frac } => {
+            let f = std.num.clamp(frac, 0.0, 1.0)
+            s.seek_drag_frac = f
+            s.seek_hover_frac = f
+            update_seek_preview(mut s, f)
+        }
+        .SeekDragEnd { frac } => {
+            let f = std.num.clamp(frac, 0.0, 1.0)
+            s.seek_dragging = false
+            s.seek_hover = false
+            if s.player.duration_ms > 0i64 {
+                let target_s = (s.player.duration_ms.to_f32() * f / 1000.0).to_i64()
+                s.player.time_ms = target_s * 1000i64
+                ipc(s, tubo.yt.cmd_seek_exact(target_s))
+            }
+        }
+        .SeekDragCancel => {
+            s.seek_dragging = false
+            s.seek_hover = false
+        }
+        .VolDragStart { vol } => {
+            let clamped = if vol < 0i64 { 0i64 } else if vol > 150i64 { 150i64 } else { vol }
+            s.vol_dragging = true
+            s.volume_pref = clamped
             s.player.volume = clamped
             s.player.muted = clamped == 0i64
             ipc(s, tubo.yt.cmd_set_volume(clamped))
         }
-        .VolumeUp => ipc(s, tubo.yt.cmd_volume(5))
-        .VolumeDown => ipc(s, tubo.yt.cmd_volume(-5))
+        .VolDragMove { vol } => {
+            let clamped = if vol < 0i64 { 0i64 } else if vol > 150i64 { 150i64 } else { vol }
+            s.volume_pref = clamped
+            s.player.volume = clamped
+            s.player.muted = clamped == 0i64
+            ipc(s, tubo.yt.cmd_set_volume(clamped))
+        }
+        .VolDragEnd => {
+            s.vol_dragging = false
+            ensure_history(mut s)
+            s.history.volume = s.volume_pref
+            persist_history(s)
+        }
+        .VolumeSet { vol } => {
+            let clamped = if vol < 0i64 { 0i64 } else if vol > 150i64 { 150i64 } else { vol }
+            s.volume_pref = clamped
+            s.player.volume = clamped
+            s.player.muted = clamped == 0i64
+            ensure_history(mut s)
+            s.history.volume = clamped
+            persist_history(s)
+            ipc(s, tubo.yt.cmd_set_volume(clamped))
+        }
+        .VolumeUp => {
+            let nv = if s.volume_pref + 5i64 > 150i64 { 150i64 } else { s.volume_pref + 5i64 }
+            s.volume_pref = nv
+            s.player.volume = nv
+            s.player.muted = false
+            ensure_history(mut s)
+            s.history.volume = nv
+            persist_history(s)
+            ipc(s, tubo.yt.cmd_set_volume(nv))
+        }
+        .VolumeDown => {
+            let nv = if s.volume_pref - 5i64 < 0i64 { 0i64 } else { s.volume_pref - 5i64 }
+            s.volume_pref = nv
+            s.player.volume = nv
+            s.player.muted = nv == 0i64
+            ensure_history(mut s)
+            s.history.volume = nv
+            persist_history(s)
+            ipc(s, tubo.yt.cmd_set_volume(nv))
+        }
         .ToggleTheater => {
+            set_pip_state(mut s, false)
             set_fullscreen_state(mut s, false)
             s.theater = !s.theater
+            sync_video_now(s)
         }
         .ToggleFullscreen => {
             if s.watch_open {
+                set_pip_state(mut s, false)
                 set_fullscreen_state(mut s, !s.fullscreen)
+                sync_video_now(s)
             }
+        }
+        .TogglePip => {
+            if s.watch_open {
+                set_pip_state(mut s, !s.pip)
+            }
+        }
+        .PipHover { on } => {
+            s.pip_hover = on
+        }
+        .PipDrag => {
+            if std.os.target() is .Windows && s.pip {
+                tubo.win.start_drag()
+            }
+        }
+        .ToggleSettings => {
+            if s.settings_page is .Closed {
+                s.settings_page = .Main
+            } else {
+                s.settings_page = .Closed
+            }
+        }
+        .SetSettingsPage { page } => {
+            s.settings_page = page
+        }
+        .SelectQuality { q } => {
+            let changed = !(s.quality == q)
+            s.quality = q
+            s.settings_page = .Closed
+            ensure_history(mut s)
+            s.history.quality = tubo.core.Quality.code(q)
+            persist_history(s)
+            s.status = "Calidad: ${tubo.core.Quality.label(q)}"
+            s.status_err = false
+            if changed && s.mpv_pid != 0u32 && s.playing_id.len() > 0 {
+                let keep_secs = if s.playing_live { 0i64 } else { s.player.time_ms / 1000i64 }
+                let cur = tubo.core.make_video(
+                    s.playing_id.clone(),
+                    s.playing_title.clone(),
+                    s.playing_channel.clone(),
+                    if s.playing_live { "NA" } else { "0:00" },
+                    "",
+                )
+                let src = s.play_source
+                let pix = s.playing_ix
+                launch_video_at(mut s, cur, src, pix, keep_secs)
+            }
+        }
+        .SelectSpeed { pct } => {
+            let clamped = if pct < 25i64 || pct > 200i64 { 100i64 } else { pct }
+            s.speed_pct = clamped
+            s.settings_page = .Closed
+            ensure_history(mut s)
+            s.history.speed_pct = clamped
+            persist_history(s)
+            ipc(s, tubo.yt.cmd_set_speed(tubo.core.speed_mpv_str(clamped)))
+        }
+        .ToggleAudioBoost => {
+            let next = !s.audio_boost
+            s.audio_boost = next
+            ensure_history(mut s)
+            s.history.audio_boost = next
+            persist_history(s)
+            ipc(s, tubo.yt.cmd_set_audio_boost(next))
+        }
+        .ToggleLoop => {
+            let next = !s.loop_video
+            s.loop_video = next
+            ipc(s, tubo.yt.cmd_set_loop(next))
+        }
+        .ToggleSub => {
+            let next = !s.sub_on
+            s.sub_on = next
+            ipc(s, tubo.yt.cmd_set_sub(next))
         }
         .PlayerStop => {
             stop_mpv(mut s)
@@ -2287,7 +2994,24 @@ priv fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.
             } else if s.mpv_pid != 0u32 {
                 s.play_ticks += 1u32
                 if std.os.target() is .Windows {
-                    s.player = tubo.win.ipc_state()
+                    let st = tubo.win.ipc_state()
+                    // Mientras el usuario arrastra, no pisamos la posicion visual optimista.
+                    if !s.seek_dragging {
+                        s.player.time_ms = st.time_ms
+                    }
+                    s.player.connected = st.connected
+                    s.player.paused = st.paused
+                    s.player.duration_ms = st.duration_ms
+                    s.player.muted = st.muted
+                    if !s.vol_dragging && st.volume >= 0i64 {
+                        s.player.volume = st.volume
+                    }
+                }
+                if s.test_preview_frac >= 0.0 && s.player.duration_ms > 0i64 {
+                    let tf = s.test_preview_frac
+                    s.seek_hover = true
+                    s.seek_hover_frac = tf
+                    update_seek_preview(mut s, tf)
                 }
                 if s.play_ticks >= s.progress_saved_tick + 15u32 {
                     s.progress_saved_tick = s.play_ticks
@@ -2296,8 +3020,13 @@ priv fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.
             }
         }
         .Escape => {
-            if s.fullscreen {
+            if !(s.settings_page is .Closed) {
+                s.settings_page = .Closed
+            } else if s.pip {
+                set_pip_state(mut s, false)
+            } else if s.fullscreen {
                 set_fullscreen_state(mut s, false)
+                sync_video_now(s)
             } else if s.searching {
                 if std.os.target() is .Windows { tubo.win.search_cancel() }
                 s.searching = false
@@ -2306,6 +3035,7 @@ priv fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.
                 s.status_err = false
             } else if s.watch_open {
                 s.watch_open = false
+                sync_video_now(s)
             } else if s.query.len() > 0 {
                 s.query = ""
             }
@@ -2359,6 +3089,23 @@ priv fn pump_thumbs(mut s: State, mut r: ui.app.Runner<Win, Msg>) needs { ui.Win
             }
         }
     }
+    let sb_up: Option<UploadJob> = std.mem.replace(mut s.sb_preview_upload, .None)
+    match move sb_up {
+        .Some(job) => {
+            let img = ui.ImageId.none()
+            let _ = r.with_window(Win.Main, |mut sh| {
+                img = sh.upload_image(job.rgba.view_of(), job.w, job.h)
+            })
+            if !img.is_none() {
+                if !s.sb_preview_img.is_none() {
+                    s.releases.push(s.sb_preview_img)
+                }
+                s.sb_preview_img = img
+                changed = true
+            }
+        }
+        .None => ()
+    }
     if changed { r.invalidate(Win.Main) }
 }
 
@@ -2378,13 +3125,7 @@ priv fn sync_native_window(mut s: State) needs { tubo.win.WinTubo } {
         }
         .None => ()
     }
-    let vis = s.watch_open && s.mpv_pid != 0u32 && !s.playing_audio
-    if vis {
-        let wl = watch_layout(s, s.win_w, s.win_h)
-        tubo.win.video_set_rect(true, wl.vx, wl.vy, wl.vw, wl.vh, s.win_w, s.win_h)
-    } else {
-        tubo.win.video_set_rect(false, 0.0, 0.0, 1.0, 1.0, s.win_w, s.win_h)
-    }
+    sync_video_now(s)
 }
 
 pub fn main() -> u8 {

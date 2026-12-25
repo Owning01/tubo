@@ -19,3 +19,42 @@ pub fn decode_thumb(bytes: [u8], w: u32, h: u32) -> Option<Bitmap> {
     let out = try { image.resize(src, w, h)? } catch { err => return .None }
     .Some(Bitmap { w: out.w, h: out.h, rgba: out.pixels })
 }
+
+/// Decodifica una imagen completa sin reescalar (para hojas storyboard).
+pub fn decode_raw(bytes: [u8]) -> Option<Bitmap> {
+    if bytes.len() == 0 {
+        return .None
+    }
+    let src = try { image.decode(bytes, image.Caps.default())? } catch { err => return .None }
+    .Some(Bitmap { w: src.w, h: src.h, rgba: src.pixels })
+}
+
+/// Recorta el rectangulo (x, y, w, h) de una hoja RGBA8 a un nuevo Bitmap.
+pub fn crop_tile(sheet: Bitmap, x: u32, y: u32, w: u32, h: u32) -> Option<Bitmap> {
+    if w == 0u32 || h == 0u32 {
+        return .None
+    }
+    if x + w > sheet.w || y + h > sheet.h {
+        return .None
+    }
+    let sw = sheet.w.to_u64()
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let xu = x.to_u64()
+    let yu = y.to_u64()
+    let out: Vec<u8> = []
+    let row_bytes = wu * 4u64
+    let stride = sw * 4u64
+    let src_len = sheet.rgba.len()
+    for r in 0u64..hu {
+        let start = (yu + r) * stride + xu * 4u64
+        let end = start + row_bytes
+        if end > src_len {
+            return .None
+        }
+        for k in start..end {
+            out.push(sheet.rgba[k])
+        }
+    }
+    .Some(Bitmap { w: w, h: h, rgba: out })
+}

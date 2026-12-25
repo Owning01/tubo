@@ -8,7 +8,9 @@ Busca videos directo por YouTube InnerTube (con fallback a `yt-dlp`), baja minia
 - **Una sola ventana real**: el video de `mpv` (D3D11 + `hwdec=auto-safe`) se embebe en un `HWND` hijo dentro de `Tubo` a través de un recorte transparente (`alpha = 0`) en la capa DirectComposition de `pkg/ui`. Nunca abre una segunda ventana.
 - **Reproductor y logo estilo YouTube**:
   - Logo propio de Tubo (píldora roja `#ff0033` + triángulo blanco) en el encabezado, en la pantalla inicial y como icono `HICON` de ventana/barra de tareas.
-  - Vista **Watch** idéntica a YouTube: video 16:9 (click = pausa, doble click = pantalla completa), barra de progreso roja clickeable con punto de seek, iconos vectoriales (`Play`/`Pause`, `Siguiente`, `Volumen` + slider interactivo/mute), tiempo `0:03 / 3:33` o `EN VIVO`, `-10`/`+10`, selector de calidad (`1080p` / `720p` / `1440p` / `Audio`), **modo Teatro**, **pantalla completa real en la misma ventana** (`Esc` para salir), bloque de info con avatar + `Copiar enlace` + `Resultados`, y panel lateral **"A continuación"**.
+  - Vista **Watch** idéntica a YouTube: video 16:9 (click = pausa, doble click = pantalla completa), barra de progreso roja con **hover/arrastre fluido** (no congela ni corta el video; seek exacto al soltar) y **miniatura flotante real (`160×90`) de YouTube Storyboards** con el tiempo exacto, iconos vectoriales (`Play`/`Pause`, `Siguiente`, `Volumen` con slider **0–150 %** y marca en 100 % / mute), tiempo `0:03 / 3:33` o `EN VIVO`, `-10`/`+10`, **menú de Configuración estilo YouTube (`⚙`)** (Velocidad `0.25x..2x`, Calidad `1440p` / `1080p` / `720p` / `480p` / `360p` / `Solo Audio` preservando el segundo actual, Subtítulos CC, **Audio reforzado `+6 dB`** y Repetir video), **modo Teatro**, **Picture-in-Picture (PiP)** flotante sin bordes (solo el video, siempre arriba, arrastrable y redimensionable), **pantalla completa real** (`Esc` para salir), bloque de info con avatar + `Favorito` + `Copiar enlace` + `Inicio`, y panel lateral **"A continuación"**.
+  - **Audio al nivel del navegador**: `--ao=wasapi`, `--volume-max=200`, filtro `lavfi=[volume=6dB,alimiter=limit=0.95:level=0]` (activo por defecto, toggleable en `⚙`) y volumen persistente en `history.json`.
+  - **Redimensionamiento en caliente**: subclass Win32 no modal (`GWLP_WNDPROC`) que redimensiona la ventana y el `HWND` del video en tiempo real sin esperar a soltar el mouse.
   - Al volver a resultados mientras reproduce, muestra una **mini-barra** al pie con botón **Ver**.
 - **Búsqueda asíncrona instantánea**: WinHTTP nativo con gzip/deflate + keep-alive contra YouTube InnerTube (`/youtubei/v1/search`) en hilo de fondo (sin congelar la UI). Fallback automático a `yt-dlp` oculto (`CREATE_NO_WINDOW`).
 - **Caché en memoria, paginación y URLs directas**: LRU de 16 búsquedas (0 ms), botón **"Cargar más resultados"**, y reproducción inmediata al pegar una URL de YouTube (`watch?v=`, `youtu.be/`, `shorts/`, `live/`, `embed/`, `m.`, `music.`).
@@ -34,7 +36,7 @@ Busca videos directo por YouTube InnerTube (con fallback a `yt-dlp`), baja minia
 | Ruta | Qué es |
 | --- | --- |
 | `pkg/tubo/core.blood` | Modelos y lógica pura: `Video`, parsers InnerTube `/search` y `/next` (`lockupViewModel` + `compactVideoRenderer`) + `yt-dlp`, `extract_video_id`, `clean_title` O(N), `normalize_spaces`/`first_char`/`json_escape` UTF-8 seguros, `SuggestTopic`, `filter_unwatched`, `Quality`, `History` (50 vistos + reanudación + 200 favoritos + decode legacy), `format_time`. |
-| `pkg/tubo/core_tests.blood` | 19 tests unitarios puros (corren en WSL). |
+| `pkg/tubo/core_tests.blood` | 21 tests unitarios puros (corren en WSL). |
 | `pkg/tubo/win_tubo.c` / `win.blood` | Capa nativa Windows: canales WinHTTP async independientes para `/search`, `/next` (relacionados + metadata) y sugerencias, fallback `yt-dlp`, pool de 4 workers de miniaturas + prune, IPC bidireccional + poller de estado, `proc_alive`/`proc_kill`, portapapeles. |
 | `pkg/tubo/yt.blood` | Resolución de herramientas, historial JSON, comandos IPC, `switch_video`/`play` con `--start` para reanudación, `stop`. |
 | `pkg/tubo/thumbs.blood` | Decodificar y reescalar miniaturas con `pkg/image`. |
@@ -58,4 +60,4 @@ wsl -d archlinux -- sh /mnt/g/Proyectos/_herramientas/tubo/scripts/wsl.sh test
 - CPU en reposo: **0 %** de 1 núcleo | RAM working set: **102,8 MB** (antes ~105 MB) | Handles: 436.
 - Búsqueda: antes `yt-dlp` síncrono **2.255 ms** bloqueando la UI; ahora InnerTube HTTPS en hilo de fondo (**~647 ms** warm sin gzip, menos con gzip/keep-alive, **0 ms** de bloqueo en UI, **0 ms** en caché).
 - Liveness de `mpv`: antes `tasklist.exe` cada 1 s; ahora `WaitForSingleObject(0)` (~5 µs).
-- Tests: **19/19 PASS**.
+- Tests: **21/21 PASS**.

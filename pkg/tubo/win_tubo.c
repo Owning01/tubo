@@ -924,6 +924,307 @@ uint64_t tb_win_suggest_copy(uint64_t gen, uint8_t *out, uint64_t cap) {
     return n;
 }
 
+/* ---------- Async YouTube Storyboard spec fetcher ---------- */
+
+static SRWLOCK g_sb_lock = SRWLOCK_INIT;
+static HANDLE g_sb_ev = NULL;
+static volatile LONG g_sb_started = 0;
+static volatile LONG64 g_sb_gen = 0;
+static uint64_t g_sb_req_gen = 0;
+static char *g_sb_vid = NULL;
+static uint64_t g_sb_res_gen = 0;
+static int32_t g_sb_status = 0;
+static char *g_sb_buf = NULL;
+static uint64_t g_sb_len = 0;
+
+static char *tb_extract_storyboard_spec(const char *html, uint64_t *out_len) {
+    if (!html) return NULL;
+    const char *key = "\"playerStoryboardSpecRenderer\":{\"spec\":\"";
+    const char *p = strstr(html, key);
+    if (!p) return NULL;
+    p += strlen(key);
+    size_t cap = 512u, len = 0u;
+    char *out = (char *)malloc(cap);
+    if (!out) return NULL;
+    while (*p && *p != '"') {
+        char ch = *p++;
+        if (ch == '\\' && *p) {
+            char nx = *p++;
+            if (nx == '/') ch = '/';
+            else if (nx == '\\') ch = '\\';
+            else if (nx == '"') ch = '"';
+            else if (nx == 'u' && strncmp(p, "0026", 4) == 0) { ch = '&'; p += 4; }
+            else if (nx == 'u' && strncmp(p, "003d", 4) == 0) { ch = '='; p += 4; }
+            else if (nx == 'u' && strncmp(p, "003D", 4) == 0) { ch = '='; p += 4; }
+            else { ch = nx; }
+        }
+        if (len + 2u >= cap) {
+            cap *= 2u;
+            char *nb = (char *)realloc(out, cap);
+            if (!nb) { free(out); return NULL; }
+            out = nb;
+        }
+        out[len++] = ch;
+    }
+    out[len] = 0;
+    if (len < 12u) { free(out); return NULL; }
+    if (out_len) *out_len = (uint64_t)len;
+    return out;
+}
+
+static char *tb_fetch_sb_spec(const char *vid, uint64_t *out_len) {
+    if (!vid || !vid[0]) return NULL;
+    HINTERNET ses = tb_http_session();
+    if (!ses) return NULL;
+    HINTERNET conn = WinHttpConnect(ses, L"www.youtube.com", INTERNET_DEFAULT_HTTPS_PORT, 0);
+    if (!conn) return NULL;
+    wchar_t wvid[48], path[128];
+    tb_widen((const uint8_t *)vid, strlen(vid), wvid, 48);
+    _snwprintf(path, 127, L"/watch?v=%ls&hl=es", wvid);
+    path[127] = 0;
+    HINTERNET req = WinHttpOpenRequest(
+        conn, L"GET", path, NULL, WINHTTP_NO_REFERER,
+        WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
+    if (!req) { WinHttpCloseHandle(conn); return NULL; }
+    WinHttpSetTimeouts(req, 6000, 6000, 6000, 10000);
+    const wchar_t *hdrs = L"Accept-Encoding: gzip, deflate\r\nAccept-Language: es-AR,es;q=0.9,en;q=0.8\r\n";
+    BOOL ok = WinHttpSendRequest(req, hdrs, (DWORD)-1L, WINHTTP_NO_REQUEST_DATA, 0, 0, 0);
+    if (ok) ok = WinHttpReceiveResponse(req, NULL);
+    DWORD status = 0, ssz = sizeof(status);
+    if (ok) {
+        WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                            WINHTTP_HEADER_NAME_BY_INDEX, &status, &ssz, WINHTTP_NO_HEADER_INDEX);
+    }
+    char *spec = NULL;
+    if (ok && status == 200u) {
+        uint64_t hlen = 0;
+        char *html = tb_http_read_all(req, 2u * 1024u * 1024u, &hlen);
+        if (html) {
+            spec = tb_extract_storyboard_spec(html, out_len);
+            free(html);
+        }
+    }
+    WinHttpCloseHandle(req);
+    WinHttpCloseHandle(conn);
+    return spec;
+}
+
+static DWORD WINAPI tb_sb_thread(LPVOID param) {
+    (void)param;
+    uint64_t last_seen = 0;
+    for (;;) {
+        AcquireSRWLockExclusive(&g_sb_lock);
+        uint64_t gen = g_sb_req_gen;
+        if (gen == 0u || gen == last_seen) {
+            ReleaseSRWLockExclusive(&g_sb_lock);
+            WaitForSingleObject(g_sb_ev, 250u);
+            continue;
+        }
+        last_seen = gen;
+        char *vid = g_sb_vid ? _strdup(g_sb_vid) : NULL;
+        ReleaseSRWLockExclusive(&g_sb_lock);
+
+        uint64_t slen = 0;
+        char *spec = vid ? tb_fetch_sb_spec(vid, &slen) : NULL;
+        int32_t st = (spec && slen > 0u) ? 1 : 2;
+        free(vid);
+
+        AcquireSRWLockExclusive(&g_sb_lock);
+        if ((uint64_t)InterlockedCompareExchange64(&g_sb_gen, 0, 0) == gen) {
+            free(g_sb_buf);
+            g_sb_buf = spec;
+            g_sb_len = slen;
+            g_sb_res_gen = gen;
+            g_sb_status = st;
+        } else {
+            free(spec);
+        }
+        ReleaseSRWLockExclusive(&g_sb_lock);
+    }
+    return 0;
+}
+
+uint64_t tb_win_sb_start(const uint8_t *vid, uint64_t vlen) {
+    if (!g_sb_ev) g_sb_ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+    uint64_t gen = (uint64_t)InterlockedIncrement64(&g_sb_gen);
+
+    AcquireSRWLockExclusive(&g_sb_lock);
+    free(g_sb_vid); g_sb_vid = tb_dup_bytes(vid, vlen);
+    g_sb_req_gen = gen;
+    g_sb_status = 0;
+    ReleaseSRWLockExclusive(&g_sb_lock);
+
+    if (InterlockedCompareExchange(&g_sb_started, 1, 0) == 0) {
+        HANDLE t = CreateThread(NULL, 0, tb_sb_thread, NULL, 0, NULL);
+        if (t) CloseHandle(t);
+    }
+    SetEvent(g_sb_ev);
+    return gen;
+}
+
+int32_t tb_win_sb_poll(uint64_t gen) {
+    uint64_t cur = (uint64_t)InterlockedCompareExchange64(&g_sb_gen, 0, 0);
+    if (cur != gen) return -1;
+    AcquireSRWLockShared(&g_sb_lock);
+    int32_t st = (g_sb_res_gen == gen) ? g_sb_status : 0;
+    ReleaseSRWLockShared(&g_sb_lock);
+    return st;
+}
+
+uint64_t tb_win_sb_len(uint64_t gen) {
+    AcquireSRWLockShared(&g_sb_lock);
+    uint64_t n = (g_sb_res_gen == gen && g_sb_buf) ? g_sb_len : 0u;
+    ReleaseSRWLockShared(&g_sb_lock);
+    return n;
+}
+
+uint64_t tb_win_sb_copy(uint64_t gen, uint8_t *out, uint64_t cap) {
+    if (!out || cap == 0u) return 0u;
+    AcquireSRWLockShared(&g_sb_lock);
+    uint64_t n = 0;
+    if (g_sb_res_gen == gen && g_sb_buf) {
+        n = g_sb_len < cap ? g_sb_len : cap;
+        memcpy(out, g_sb_buf, (size_t)n);
+    }
+    ReleaseSRWLockShared(&g_sb_lock);
+    return n;
+}
+
+/* ---------- Async YouTube Storyboard JPEG sheet downloader ---------- */
+
+static SRWLOCK g_sbs_lock = SRWLOCK_INIT;
+static HANDLE g_sbs_ev = NULL;
+static volatile LONG g_sbs_started = 0;
+static volatile LONG64 g_sbs_gen = 0;
+static uint64_t g_sbs_req_gen = 0;
+static char *g_sbs_url = NULL;
+static char *g_sbs_path = NULL;
+static uint64_t g_sbs_res_gen = 0;
+static int32_t g_sbs_status = 0;
+
+static int tb_download_url_to_file(const char *url, const char *path) {
+    if (!url || !url[0] || !path || !path[0]) return 0;
+    wchar_t wpath[640], wtmp[640], wurl[2048];
+    tb_widen((const uint8_t *)path, strlen(path), wpath, 640);
+    if (GetFileAttributesW(wpath) != INVALID_FILE_ATTRIBUTES) {
+        return 1;
+    }
+    tb_widen((const uint8_t *)url, strlen(url), wurl, 2048);
+    URL_COMPONENTSW uc;
+    ZeroMemory(&uc, sizeof(uc));
+    uc.dwStructSize = (DWORD)sizeof(uc);
+    wchar_t host[256], upath[1792];
+    uc.lpszHostName = host; uc.dwHostNameLength = 255;
+    uc.lpszUrlPath = upath; uc.dwUrlPathLength = 1791;
+    if (!WinHttpCrackUrl(wurl, 0, 0, &uc)) return 0;
+
+    HINTERNET ses = tb_http_session();
+    if (!ses) return 0;
+    HINTERNET conn = WinHttpConnect(ses, host, uc.nPort, 0);
+    if (!conn) return 0;
+    DWORD flags = (uc.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
+    HINTERNET req = WinHttpOpenRequest(
+        conn, L"GET", upath, NULL, WINHTTP_NO_REFERER,
+        WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
+    if (!req) { WinHttpCloseHandle(conn); return 0; }
+    WinHttpSetTimeouts(req, 5000, 5000, 5000, 8000);
+    BOOL ok = WinHttpSendRequest(req, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0);
+    if (ok) ok = WinHttpReceiveResponse(req, NULL);
+    DWORD status = 0, ssz = sizeof(status);
+    if (ok) {
+        WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                            WINHTTP_HEADER_NAME_BY_INDEX, &status, &ssz, WINHTTP_NO_HEADER_INDEX);
+    }
+    int saved = 0;
+    if (ok && status == 200u) {
+        uint64_t blen = 0;
+        char *img = tb_http_read_all(req, 1024u * 1024u, &blen);
+        if (img && blen > 128u) {
+            // Ensure parent directory exists.
+            wchar_t wdir[640];
+            wcscpy_s(wdir, 640, wpath);
+            wchar_t *slash = wcsrchr(wdir, L'\\');
+            if (slash) { *slash = 0; CreateDirectoryW(wdir, NULL); }
+            _snwprintf(wtmp, 639, L"%ls.%lu.tmp", wpath, (unsigned long)GetCurrentThreadId());
+            wtmp[639] = 0;
+            HANDLE f = CreateFileW(wtmp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+            if (f != INVALID_HANDLE_VALUE) {
+                DWORD wr = 0;
+                BOOL wok = WriteFile(f, img, (DWORD)blen, &wr, NULL);
+                CloseHandle(f);
+                if (wok && wr == (DWORD)blen) {
+                    MoveFileExW(wtmp, wpath, MOVEFILE_REPLACE_EXISTING);
+                    saved = 1;
+                } else {
+                    DeleteFileW(wtmp);
+                }
+            }
+        }
+        if (img) free(img);
+    }
+    WinHttpCloseHandle(req);
+    WinHttpCloseHandle(conn);
+    return saved;
+}
+
+static DWORD WINAPI tb_sbs_thread(LPVOID param) {
+    (void)param;
+    uint64_t last_seen = 0;
+    for (;;) {
+        AcquireSRWLockExclusive(&g_sbs_lock);
+        uint64_t gen = g_sbs_req_gen;
+        if (gen == 0u || gen == last_seen) {
+            ReleaseSRWLockExclusive(&g_sbs_lock);
+            WaitForSingleObject(g_sbs_ev, 250u);
+            continue;
+        }
+        last_seen = gen;
+        char *url = g_sbs_url ? _strdup(g_sbs_url) : NULL;
+        char *path = g_sbs_path ? _strdup(g_sbs_path) : NULL;
+        ReleaseSRWLockExclusive(&g_sbs_lock);
+
+        int ok = tb_download_url_to_file(url, path);
+        free(url);
+        free(path);
+
+        AcquireSRWLockExclusive(&g_sbs_lock);
+        if ((uint64_t)InterlockedCompareExchange64(&g_sbs_gen, 0, 0) == gen) {
+            g_sbs_res_gen = gen;
+            g_sbs_status = ok ? 1 : 2;
+        }
+        ReleaseSRWLockExclusive(&g_sbs_lock);
+    }
+    return 0;
+}
+
+uint64_t tb_win_sb_sheet_start(const uint8_t *url, uint64_t ulen, const uint8_t *path, uint64_t plen) {
+    if (!g_sbs_ev) g_sbs_ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+    uint64_t gen = (uint64_t)InterlockedIncrement64(&g_sbs_gen);
+
+    AcquireSRWLockExclusive(&g_sbs_lock);
+    free(g_sbs_url);  g_sbs_url  = tb_dup_bytes(url, ulen);
+    free(g_sbs_path); g_sbs_path = tb_dup_bytes(path, plen);
+    g_sbs_req_gen = gen;
+    g_sbs_status = 0;
+    ReleaseSRWLockExclusive(&g_sbs_lock);
+
+    if (InterlockedCompareExchange(&g_sbs_started, 1, 0) == 0) {
+        HANDLE t = CreateThread(NULL, 0, tb_sbs_thread, NULL, 0, NULL);
+        if (t) CloseHandle(t);
+    }
+    SetEvent(g_sbs_ev);
+    return gen;
+}
+
+int32_t tb_win_sb_sheet_poll(uint64_t gen) {
+    uint64_t cur = (uint64_t)InterlockedCompareExchange64(&g_sbs_gen, 0, 0);
+    if (cur != gen) return -1;
+    AcquireSRWLockShared(&g_sbs_lock);
+    int32_t st = (g_sbs_res_gen == gen) ? g_sbs_status : 0;
+    ReleaseSRWLockShared(&g_sbs_lock);
+    return st;
+}
+
 /* ---------- 4-worker WinHTTP thumbnail pool + atomic write + prune ---------- */
 
 #define TB_THUMB_CAP 128
@@ -1272,6 +1573,194 @@ static HICON tb_make_logo_icon(int size) {
     return ic;
 }
 
+static int g_tb_pip = 0;
+static LONG_PTR g_tb_pip_style = 0;
+static LONG_PTR g_tb_pip_exstyle = 0;
+static WINDOWPLACEMENT g_tb_pip_wp;
+
+static int g_tb_lm_watch = 0;
+static int g_tb_lm_theater = 0;
+static int g_tb_lm_fs = 0;
+static int g_tb_lm_pip = 0;
+static int g_tb_lm_audio = 0;
+
+static WNDPROC g_tb_orig_wndproc = NULL;
+static int g_tb_subclassed = 0;
+static int g_tb_drag_mode = 0; // 0 none, 1 resize, 2 move (PiP)
+static int g_tb_drag_edge = 0;
+static POINT g_tb_drag_pt;
+static RECT g_tb_drag_rc;
+
+static void tb_apply_video_px(int vis, int px, int py, int pw, int ph) {
+    if (!g_tb_video_hwnd || !IsWindow(g_tb_video_hwnd)) return;
+    if (!vis) {
+        if (g_tb_last_vis != 0) {
+            ShowWindow(g_tb_video_hwnd, SW_HIDE);
+            g_tb_last_vis = 0;
+        }
+        return;
+    }
+    if (pw < 1) pw = 1;
+    if (ph < 1) ph = 1;
+    if (g_tb_last_vis == 1 && px == g_tb_last_x && py == g_tb_last_y && pw == g_tb_last_w && ph == g_tb_last_h) {
+        return;
+    }
+    g_tb_last_vis = 1;
+    g_tb_last_x = px;
+    g_tb_last_y = py;
+    g_tb_last_w = pw;
+    g_tb_last_h = ph;
+    SetWindowPos(g_tb_video_hwnd, HWND_BOTTOM, px, py, pw, ph, SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOCOPYBITS);
+}
+
+static void tb_recalc_video_rect(HWND main_h) {
+    if (!main_h || !g_tb_video_hwnd || !IsWindow(g_tb_video_hwnd)) return;
+    if (!g_tb_lm_watch || g_tb_lm_audio) {
+        tb_apply_video_px(0, 0, 0, 1, 1);
+        return;
+    }
+    RECT cr;
+    if (!GetClientRect(main_h, &cr)) return;
+    UINT dpi = tb_dpi_of(main_h);
+    double scale = (double)dpi / 96.0;
+    double ww = (double)(cr.right - cr.left) / scale;
+    double wh = (double)(cr.bottom - cr.top) / scale;
+    if (ww < 10.0 || wh < 10.0) return;
+
+    double vx = 0.0, vy = 0.0, vw = ww, vh = wh;
+    if (g_tb_lm_pip || g_tb_pip) {
+        vx = 0.0; vy = 0.0; vw = ww; vh = wh;
+    } else if (g_tb_lm_fs || g_tb_fullscreen) {
+        vh = wh - 50.0;
+        if (vh < 120.0) vh = 120.0;
+        vx = 0.0; vy = 0.0; vw = ww;
+    } else {
+        double margin = 20.0, header_h = 56.0, ctrl_h = 50.0, info_h = 82.0;
+        int show_side = (!g_tb_lm_theater && ww >= 880.0);
+        double side_w = 0.0;
+        if (show_side) {
+            side_w = ww * 0.31;
+            if (side_w < 300.0) side_w = 300.0;
+            if (side_w > 380.0) side_w = 380.0;
+        }
+        double gap = show_side ? 18.0 : 0.0;
+        double pw = ww - margin * 2.0 - gap - side_w;
+        if (pw < 320.0) pw = 320.0;
+        double px = margin;
+        double py = header_h + 6.0;
+        double max_vh = g_tb_lm_theater ? (wh - py - ctrl_h - 86.0) : (wh - py - ctrl_h - info_h - 8.0);
+        if (max_vh < 200.0) max_vh = 200.0;
+        double want_vh = pw * 9.0 / 16.0;
+        vh = want_vh;
+        if (vh < 180.0) vh = 180.0;
+        if (vh > max_vh) vh = max_vh;
+        vw = vh * 16.0 / 9.0;
+        if (vw > pw) vw = pw;
+        vx = px + (pw - vw) * 0.5;
+        vy = py;
+    }
+    tb_apply_video_px(1, (int)(vx * scale + 0.5), (int)(vy * scale + 0.5),
+                      (int)(vw * scale + 0.5), (int)(vh * scale + 0.5));
+}
+
+void tb_win_set_layout_mode(int32_t watch_open, int32_t theater, int32_t fs, int32_t pip, int32_t audio_only) {
+    g_tb_lm_watch = watch_open;
+    g_tb_lm_theater = theater;
+    g_tb_lm_fs = fs;
+    g_tb_lm_pip = pip;
+    g_tb_lm_audio = audio_only;
+    HWND h = tb_main_window();
+    if (h) tb_recalc_video_rect(h);
+}
+
+static LRESULT CALLBACK tb_main_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (g_tb_pip) {
+        if (msg == WM_NCCALCSIZE && wp == TRUE) {
+            return 0;
+        }
+        if (msg == WM_NCHITTEST) {
+            POINT pt;
+            pt.x = (int)(short)LOWORD(lp);
+            pt.y = (int)(short)HIWORD(lp);
+            RECT rc;
+            GetWindowRect(hwnd, &rc);
+            int m = 8;
+            int l = (pt.x < rc.left + m);
+            int r = (pt.x >= rc.right - m);
+            int t = (pt.y < rc.top + m);
+            int b = (pt.y >= rc.bottom - m);
+            if (t && l) return HTTOPLEFT;
+            if (t && r) return HTTOPRIGHT;
+            if (b && l) return HTBOTTOMLEFT;
+            if (b && r) return HTBOTTOMRIGHT;
+            if (l) return HTLEFT;
+            if (r) return HTRIGHT;
+            if (t) return HTTOP;
+            if (b) return HTBOTTOM;
+            return HTCLIENT;
+        }
+    }
+
+    if (msg == WM_NCLBUTTONDOWN && !g_tb_fullscreen && wp >= HTLEFT && wp <= HTBOTTOMRIGHT) {
+        g_tb_drag_mode = 1;
+        g_tb_drag_edge = (int)wp;
+        GetCursorPos(&g_tb_drag_pt);
+        GetWindowRect(hwnd, &g_tb_drag_rc);
+        SetCapture(hwnd);
+        return 0;
+    }
+
+    if (msg == WM_MOUSEMOVE && g_tb_drag_mode != 0) {
+        POINT cur;
+        GetCursorPos(&cur);
+        int dx = cur.x - g_tb_drag_pt.x;
+        int dy = cur.y - g_tb_drag_pt.y;
+        if (g_tb_drag_mode == 2) {
+            SetWindowPos(hwnd, NULL, g_tb_drag_rc.left + dx, g_tb_drag_rc.top + dy, 0, 0,
+                         SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            return 0;
+        }
+        if (g_tb_drag_mode == 1) {
+            RECT nr = g_tb_drag_rc;
+            int e = g_tb_drag_edge;
+            int min_w = g_tb_pip ? 280 : 520;
+            int min_h = g_tb_pip ? 158 : 340;
+            if (e == HTLEFT || e == HTTOPLEFT || e == HTBOTTOMLEFT) {
+                nr.left += dx;
+                if (nr.right - nr.left < min_w) nr.left = nr.right - min_w;
+            }
+            if (e == HTRIGHT || e == HTTOPRIGHT || e == HTBOTTOMRIGHT) {
+                nr.right += dx;
+                if (nr.right - nr.left < min_w) nr.right = nr.left + min_w;
+            }
+            if (e == HTTOP || e == HTTOPLEFT || e == HTTOPRIGHT) {
+                nr.top += dy;
+                if (nr.bottom - nr.top < min_h) nr.top = nr.bottom - min_h;
+            }
+            if (e == HTBOTTOM || e == HTBOTTOMLEFT || e == HTBOTTOMRIGHT) {
+                nr.bottom += dy;
+                if (nr.bottom - nr.top < min_h) nr.bottom = nr.top + min_h;
+            }
+            SetWindowPos(hwnd, NULL, nr.left, nr.top, nr.right - nr.left, nr.bottom - nr.top,
+                         SWP_NOZORDER | SWP_NOACTIVATE);
+            return 0;
+        }
+    }
+
+    if ((msg == WM_LBUTTONUP || msg == WM_CAPTURECHANGED) && g_tb_drag_mode != 0) {
+        g_tb_drag_mode = 0;
+        if (msg == WM_LBUTTONUP) ReleaseCapture();
+        return 0;
+    }
+
+    LRESULT res = g_tb_orig_wndproc ? CallWindowProcW(g_tb_orig_wndproc, hwnd, msg, wp, lp)
+                                    : DefWindowProcW(hwnd, msg, wp, lp);
+    if (msg == WM_SIZE && wp != SIZE_MINIMIZED) {
+        tb_recalc_video_rect(hwnd);
+    }
+    return res;
+}
+
 int32_t tb_win_init_window(void) {
     HWND h = tb_main_window();
     if (!h) return 0;
@@ -1281,6 +1770,10 @@ int32_t tb_win_init_window(void) {
         HICON sml = tb_make_logo_icon(16);
         if (big) SendMessageW(h, WM_SETICON, ICON_BIG, (LPARAM)big);
         if (sml) SendMessageW(h, WM_SETICON, ICON_SMALL, (LPARAM)sml);
+    }
+    if (!g_tb_subclassed) {
+        g_tb_orig_wndproc = (WNDPROC)SetWindowLongPtrW(h, GWLP_WNDPROC, (LONG_PTR)tb_main_wndproc);
+        if (g_tb_orig_wndproc) g_tb_subclassed = 1;
     }
     return 1;
 }
@@ -1351,34 +1844,25 @@ void tb_win_video_set_rect(int32_t visible, float x_pt, float y_pt, float w_pt, 
     HWND main_h = tb_main_window();
     if (!main_h) return;
     if (!visible) {
-        if (g_tb_last_vis != 0) {
-            ShowWindow(g_tb_video_hwnd, SW_HIDE);
-            g_tb_last_vis = 0;
-        }
+        tb_apply_video_px(0, 0, 0, 1, 1);
         return;
     }
     UINT dpi = tb_dpi_of(main_h);
     double scale = (double)dpi / 96.0;
-    int px = (int)((double)x_pt * scale + 0.5);
-    int py = (int)((double)y_pt * scale + 0.5);
-    int pw = (int)((double)w_pt * scale + 0.5);
-    int ph = (int)((double)h_pt * scale + 0.5);
-    if (pw < 1) pw = 1;
-    if (ph < 1) ph = 1;
-    if (g_tb_last_vis == 1 && px == g_tb_last_x && py == g_tb_last_y && pw == g_tb_last_w && ph == g_tb_last_h) {
-        return;
-    }
-    g_tb_last_vis = 1;
-    g_tb_last_x = px;
-    g_tb_last_y = py;
-    g_tb_last_w = pw;
-    g_tb_last_h = ph;
-    SetWindowPos(g_tb_video_hwnd, HWND_BOTTOM, px, py, pw, ph, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    tb_apply_video_px(1, (int)((double)x_pt * scale + 0.5), (int)((double)y_pt * scale + 0.5),
+                      (int)((double)w_pt * scale + 0.5), (int)((double)h_pt * scale + 0.5));
 }
 
 void tb_win_set_fullscreen(int32_t on) {
     HWND h = tb_main_window();
     if (!h) return;
+    if (on && g_tb_pip) {
+        SetWindowLongPtrW(h, GWL_STYLE, g_tb_pip_style);
+        SetWindowPlacement(h, &g_tb_pip_wp);
+        SetWindowPos(h, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED);
+        g_tb_pip = 0;
+        g_tb_lm_pip = 0;
+    }
     if (on && !g_tb_fullscreen) {
         g_tb_saved_wp.length = (UINT)sizeof(WINDOWPLACEMENT);
         GetWindowPlacement(h, &g_tb_saved_wp);
@@ -1396,6 +1880,8 @@ void tb_win_set_fullscreen(int32_t on) {
                 mi.rcMonitor.bottom - mi.rcMonitor.top,
                 SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
             g_tb_fullscreen = 1;
+            g_tb_lm_fs = 1;
+            tb_recalc_video_rect(h);
         }
     } else if (!on && g_tb_fullscreen) {
         SetWindowLongPtrW(h, GWL_STYLE, g_tb_saved_style);
@@ -1403,5 +1889,56 @@ void tb_win_set_fullscreen(int32_t on) {
         SetWindowPos(h, NULL, 0, 0, 0, 0,
                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
         g_tb_fullscreen = 0;
+        g_tb_lm_fs = 0;
+        tb_recalc_video_rect(h);
     }
+}
+
+void tb_win_set_pip(int32_t on) {
+    HWND h = tb_main_window();
+    if (!h) return;
+    if (on && !g_tb_pip) {
+        if (g_tb_fullscreen) {
+            tb_win_set_fullscreen(0);
+        }
+        g_tb_pip_wp.length = (UINT)sizeof(WINDOWPLACEMENT);
+        GetWindowPlacement(h, &g_tb_pip_wp);
+        g_tb_pip_style = GetWindowLongPtrW(h, GWL_STYLE);
+        g_tb_pip_exstyle = GetWindowLongPtrW(h, GWL_EXSTYLE);
+        HMONITOR mon = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO mi;
+        mi.cbSize = (DWORD)sizeof(mi);
+        UINT dpi = tb_dpi_of(h);
+        double scale = (double)dpi / 96.0;
+        int pw = (int)(480.0 * scale + 0.5);
+        int ph = (int)(270.0 * scale + 0.5);
+        int margin = (int)(24.0 * scale + 0.5);
+        int px = 100, py = 100;
+        if (GetMonitorInfoW(mon, &mi)) {
+            px = mi.rcWork.right - pw - margin;
+            py = mi.rcWork.bottom - ph - margin;
+        }
+        g_tb_pip = 1;
+        g_tb_lm_pip = 1;
+        SetWindowLongPtrW(h, GWL_STYLE, (LONG_PTR)(WS_POPUP | WS_THICKFRAME | WS_VISIBLE));
+        SetWindowPos(h, HWND_TOPMOST, px, py, pw, ph, SWP_FRAMECHANGED | SWP_SHOWWINDOW | SWP_NOACTIVATE);
+        tb_recalc_video_rect(h);
+    } else if (!on && g_tb_pip) {
+        g_tb_pip = 0;
+        g_tb_lm_pip = 0;
+        SetWindowLongPtrW(h, GWL_STYLE, g_tb_pip_style);
+        SetWindowPlacement(h, &g_tb_pip_wp);
+        SetWindowPos(h, HWND_NOTOPMOST, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+        tb_recalc_video_rect(h);
+    }
+}
+
+void tb_win_start_drag(void) {
+    HWND h = tb_main_window();
+    if (!h) return;
+    g_tb_drag_mode = 2;
+    GetCursorPos(&g_tb_drag_pt);
+    GetWindowRect(h, &g_tb_drag_rc);
+    SetCapture(h);
 }

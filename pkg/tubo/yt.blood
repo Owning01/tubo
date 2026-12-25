@@ -314,8 +314,25 @@ pub fn cmd_pause() -> str { "{\"command\":[\"cycle\",\"pause\"]}" }
 pub fn cmd_mute() -> str { "{\"command\":[\"cycle\",\"mute\"]}" }
 pub fn cmd_seek(secs: i64) -> str { "{\"command\":[\"seek\",$secs,\"relative\"]}" }
 pub fn cmd_seek_abs(secs: i64) -> str { "{\"command\":[\"seek\",$secs,\"absolute\"]}" }
+pub fn cmd_seek_exact(secs: i64) -> str { "{\"command\":[\"seek\",$secs,\"absolute\",\"exact\"]}" }
 pub fn cmd_volume(delta: i64) -> str { "{\"command\":[\"add\",\"volume\",$delta]}" }
 pub fn cmd_set_volume(vol: i64) -> str { "{\"command\":[\"set_property\",\"volume\",$vol]}" }
+pub fn cmd_set_speed(speed_str: str) -> str { "{\"command\":[\"set_property\",\"speed\",$speed_str]}" }
+pub fn cmd_set_loop(on: bool) -> str {
+    let v = if on { "inf" } else { "no" }
+    "{\"command\":[\"set_property\",\"loop-file\",\"$v\"]}"
+}
+pub fn cmd_set_sub(on: bool) -> str {
+    let v = if on { "true" } else { "false" }
+    "{\"command\":[\"set_property\",\"sub-visibility\",$v]}"
+}
+pub fn cmd_set_audio_boost(on: bool) -> str {
+    if on {
+        "{\"command\":[\"set_property\",\"af\",\"lavfi=[volume=6dB,alimiter=limit=0.95:level=0]\"]}"
+    } else {
+        "{\"command\":[\"set_property\",\"af\",\"\"]}"
+    }
+}
 pub fn cmd_fullscreen() -> str { "{\"command\":[\"cycle\",\"fullscreen\"]}" }
 pub fn cmd_quit() -> str { "{\"command\":[\"quit\"]}" }
 
@@ -351,14 +368,29 @@ pub fn process_alive(pid: u32) -> bool needs { std.sys.Process, tubo.win.WinTubo
 }
 
 /// Lanza mpv embebido en `wid` (una sola ventana) o sin ventana en modo Audio.
-pub fn play(mpv: str, ytdlp: str, ffmpeg: str, url: str, title: str, pipe: str, quality: tubo.core.Quality, wid: u64, start_secs: i64) -> Result<u32, str> needs { std.sys.Process, std.sys.Env } {
+pub fn play(mpv: str, ytdlp: str, ffmpeg: str, url: str, title: str, pipe: str, quality: tubo.core.Quality, wid: u64, start_secs: i64, volume: i64, audio_boost: bool, speed_pct: i64) -> Result<u32, str> needs { std.sys.Process, std.sys.Env } {
     if mpv.len() == 0 {
         return .Err("No se encontró mpv.exe (TUBO_MPV o bin/mpv/mpv.exe)")
     }
     let audio_only = quality is .Audio
     let fmt = tubo.core.ytdl_format(quality, ffmpeg.len() > 0)
+    let vol = if volume < 0i64 { 0i64 } else if volume > 150i64 { 150i64 } else { volume }
     let cmd = std.sys.command(mpv)
     std.sys.arg(mut cmd, "--no-terminal")
+    std.sys.arg(mut cmd, "--ao=wasapi")
+    std.sys.arg(mut cmd, "--volume-max=200")
+    std.sys.arg(mut cmd, "--volume=$vol")
+    if audio_boost {
+        std.sys.arg(mut cmd, "--af=lavfi=[volume=6dB,alimiter=limit=0.95:level=0]")
+    }
+    if speed_pct != 100i64 {
+        std.sys.arg(mut cmd, "--speed=${tubo.core.speed_mpv_str(speed_pct)}")
+    }
+    std.sys.arg(mut cmd, "--slang=es,es-419,en")
+    std.sys.arg(mut cmd, "--sub-visibility=no")
+    std.sys.arg(mut cmd, "--hr-seek=yes")
+    std.sys.arg(mut cmd, "--hr-seek-framedrop=yes")
+    std.sys.arg(mut cmd, "--demuxer-seekable-cache=yes")
     match std.sys.Env.var("TUBO_MPV_LOG") {
         .Some(lp) => { if lp.len() > 0 { std.sys.arg(mut cmd, "--log-file=$lp") } }
         .None => ()
@@ -374,6 +406,7 @@ pub fn play(mpv: str, ytdlp: str, ffmpeg: str, url: str, title: str, pipe: str, 
         std.sys.arg(mut cmd, "--vo=gpu")
         std.sys.arg(mut cmd, "--gpu-api=d3d11")
         std.sys.arg(mut cmd, "--d3d11-flip=yes")
+        std.sys.arg(mut cmd, "--d3d11-sync-interval=1")
         std.sys.arg(mut cmd, "--hwdec=auto-safe")
         std.sys.arg(mut cmd, "--no-osc")
         std.sys.arg(mut cmd, "--no-osd-bar")

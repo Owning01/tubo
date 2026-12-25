@@ -18,6 +18,12 @@ pub enum Icon {
     StarFilled
     StarOutline
     Refresh
+    Settings
+    Pip
+    ExitPip
+    Check
+    ChevronRight
+    ChevronLeft
 }
 
 priv const TAU: f32 = 6.2831855
@@ -202,6 +208,65 @@ pub fn paint(mut c: ui.canvas.Ctx, size: f32, icon: Icon, color: ui.Color, weigh
                 color,
                 0u32,
             )
+        }
+        .Settings => {
+            // Anillo principal + 8 dientes alrededor.
+            c.arc(ui.canvas.Pt.new(cx, cy), 0.36 * s, 0.0, TAU, st(color, weight * 1.15))
+            let tooth = st(color, weight * 1.35)
+            let r0 = 0.48 * s
+            let r1 = 0.66 * s
+            let d = 0.7071
+            ln(mut c, cx, cy - r0, cx, cy - r1, tooth)
+            ln(mut c, cx, cy + r0, cx, cy + r1, tooth)
+            ln(mut c, cx - r0, cy, cx - r1, cy, tooth)
+            ln(mut c, cx + r0, cy, cx + r1, cy, tooth)
+            ln(mut c, cx + r0 * d, cy - r0 * d, cx + r1 * d, cy - r1 * d, tooth)
+            ln(mut c, cx + r0 * d, cy + r0 * d, cx + r1 * d, cy + r1 * d, tooth)
+            ln(mut c, cx - r0 * d, cy + r0 * d, cx - r1 * d, cy + r1 * d, tooth)
+            ln(mut c, cx - r0 * d, cy - r0 * d, cx - r1 * d, cy - r1 * d, tooth)
+        }
+        .Pip => {
+            let x0 = cx - 0.68 * s
+            let x1 = cx + 0.68 * s
+            let y0 = cy - 0.50 * s
+            let y1 = cy + 0.50 * s
+            ln(mut c, x0, y0, x1, y0, ink)
+            ln(mut c, x1, y0, x1, y1, ink)
+            ln(mut c, x1, y1, x0, y1, ink)
+            ln(mut c, x0, y1, x0, y0, ink)
+            // Mini rectangulo abajo a la derecha (2 triangulos).
+            let px0 = cx + 0.02 * s
+            let px1 = cx + 0.54 * s
+            let py0 = cy + 0.02 * s
+            let py1 = cy + 0.36 * s
+            c.tri_solid(ui.canvas.Pt.new(px0, py0), ui.canvas.Pt.new(px1, py0), ui.canvas.Pt.new(px1, py1), color, 0u32)
+            c.tri_solid(ui.canvas.Pt.new(px0, py0), ui.canvas.Pt.new(px1, py1), ui.canvas.Pt.new(px0, py1), color, 0u32)
+        }
+        .ExitPip => {
+            let x0 = cx - 0.68 * s
+            let x1 = cx + 0.68 * s
+            let y0 = cy - 0.50 * s
+            let y1 = cy + 0.50 * s
+            ln(mut c, x0, y0, x1, y0, ink)
+            ln(mut c, x1, y0, x1, y1, ink)
+            ln(mut c, x1, y1, x0, y1, ink)
+            ln(mut c, x0, y1, x0, y0, ink)
+            // Flecha diagonal hacia arriba-izquierda.
+            ln(mut c, cx + 0.28 * s, cy + 0.20 * s, cx - 0.34 * s, cy - 0.22 * s, ink)
+            ln(mut c, cx - 0.34 * s, cy - 0.22 * s, cx - 0.04 * s, cy - 0.22 * s, ink)
+            ln(mut c, cx - 0.34 * s, cy - 0.22 * s, cx - 0.34 * s, cy + 0.08 * s, ink)
+        }
+        .Check => {
+            ln(mut c, cx - 0.46 * s, cy + 0.04 * s, cx - 0.12 * s, cy + 0.38 * s, ink)
+            ln(mut c, cx - 0.12 * s, cy + 0.38 * s, cx + 0.52 * s, cy - 0.36 * s, ink)
+        }
+        .ChevronRight => {
+            ln(mut c, cx - 0.20 * s, cy - 0.42 * s, cx + 0.24 * s, cy, ink)
+            ln(mut c, cx + 0.24 * s, cy, cx - 0.20 * s, cy + 0.42 * s, ink)
+        }
+        .ChevronLeft => {
+            ln(mut c, cx + 0.20 * s, cy - 0.42 * s, cx - 0.24 * s, cy, ink)
+            ln(mut c, cx - 0.24 * s, cy, cx + 0.20 * s, cy + 0.42 * s, ink)
         }
     }
 }
