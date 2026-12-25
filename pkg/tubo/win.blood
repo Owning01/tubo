@@ -1,0 +1,126 @@
+namespace tubo.win
+
+// Wrappers Blood sobre win_tubo.c (solo se alcanzan en Windows).
+
+pub shareable extern service WinTubo {
+    fn tb_win_proc_alive(pid: u32) -> i32 = "tb_win_proc_alive";
+    fn tb_win_proc_kill(pid: u32) = "tb_win_proc_kill";
+    fn tb_win_clipboard_set(text: [u8]) -> i32 = "tb_win_clipboard_set";
+    fn tb_win_ipc_send(pipe: [u8], line: [u8]) -> i32 = "tb_win_ipc_send";
+    fn tb_win_ipc_watch(pipe: [u8], pid: u32) = "tb_win_ipc_watch";
+    fn tb_win_ipc_state(mut out: [i64]) -> i32 = "tb_win_ipc_state";
+    fn tb_win_search_start(query: [u8], cont: [u8], ytdlp: [u8], tmpfile: [u8]) -> u64 = "tb_win_search_start";
+    fn tb_win_search_cancel() = "tb_win_search_cancel";
+    fn tb_win_search_poll(gen: u64) -> i32 = "tb_win_search_poll";
+    fn tb_win_search_len(gen: u64) -> u64 = "tb_win_search_len";
+    fn tb_win_search_copy(gen: u64, mut out: [u8]) -> u64 = "tb_win_search_copy";
+    fn tb_win_thumb_clear() = "tb_win_thumb_clear";
+    fn tb_win_thumb_queue(dir: [u8], id: [u8]) = "tb_win_thumb_queue";
+    fn tb_win_thumb_ready_seq() -> u64 = "tb_win_thumb_ready_seq";
+    fn tb_win_thumb_inflight() -> i32 = "tb_win_thumb_inflight";
+    fn tb_win_thumb_prune(dir: [u8], max_files: u32) = "tb_win_thumb_prune";
+}
+
+/// Estado en vivo reportado por mpv via IPC en segundo plano.
+@derive(Copy, std.Show)
+pub struct PlayerState {
+    pub connected: bool = false
+    pub paused: bool = false
+    pub time_ms: i64 = 0
+    pub duration_ms: i64 = 0
+    pub volume: i64 = 100
+    pub muted: bool = false
+}
+
+pub fn proc_alive(pid: u32) -> bool needs { WinTubo } {
+    WinTubo.tb_win_proc_alive(pid) != 0
+}
+
+pub fn proc_kill(pid: u32) needs { WinTubo } {
+    WinTubo.tb_win_proc_kill(pid)
+}
+
+pub fn clipboard_set(text: str) -> bool needs { WinTubo } {
+    let b = std.bytes.of_str(text)
+    WinTubo.tb_win_clipboard_set(b.view_of()) != 0
+}
+
+pub fn ipc_send(pipe: str, line: str) -> bool needs { WinTubo } {
+    let p = std.bytes.of_str(pipe)
+    let l = std.bytes.of_str(line)
+    WinTubo.tb_win_ipc_send(p.view_of(), l.view_of()) != 0
+}
+
+pub fn ipc_watch(pipe: str, pid: u32) needs { WinTubo } {
+    let p = std.bytes.of_str(pipe)
+    WinTubo.tb_win_ipc_watch(p.view_of(), pid)
+}
+
+pub fn ipc_state() -> PlayerState needs { WinTubo } {
+    let buf = [0i64, 0i64, 0i64, 0i64, 100i64, 0i64]
+    let n = WinTubo.tb_win_ipc_state(mut buf)
+    if n < 6 {
+        return PlayerState {}
+    }
+    PlayerState {
+        connected: buf[0] != 0i64
+        paused: buf[1] != 0i64
+        time_ms: buf[2]
+        duration_ms: buf[3]
+        volume: buf[4]
+        muted: buf[5] != 0i64
+    }
+}
+
+pub fn search_start(query: str, cont: str, ytdlp: str, tmpfile: str) -> u64 needs { WinTubo } {
+    let q = std.bytes.of_str(query)
+    let c = std.bytes.of_str(cont)
+    let y = std.bytes.of_str(ytdlp)
+    let t = std.bytes.of_str(tmpfile)
+    WinTubo.tb_win_search_start(q.view_of(), c.view_of(), y.view_of(), t.view_of())
+}
+
+pub fn search_cancel() needs { WinTubo } {
+    WinTubo.tb_win_search_cancel()
+}
+
+pub fn search_poll(gen: u64) -> i32 needs { WinTubo } {
+    WinTubo.tb_win_search_poll(gen)
+}
+
+pub fn search_take(gen: u64) -> str needs { WinTubo } {
+    let n = WinTubo.tb_win_search_len(gen)
+    if n == 0u64 {
+        return ""
+    }
+    let buf = std.bytes.Bytes.zeroed(n)
+    let sl = buf.slice_mut(0, n)
+    let got = WinTubo.tb_win_search_copy(gen, mut sl)
+    if got == 0u64 {
+        return ""
+    }
+    std.text.from_utf8_lossy(buf.view_range(0, got))
+}
+
+pub fn thumb_clear() needs { WinTubo } {
+    WinTubo.tb_win_thumb_clear()
+}
+
+pub fn thumb_queue(dir: str, id: str) needs { WinTubo } {
+    let d = std.bytes.of_str(dir)
+    let i = std.bytes.of_str(id)
+    WinTubo.tb_win_thumb_queue(d.view_of(), i.view_of())
+}
+
+pub fn thumb_ready_seq() -> u64 needs { WinTubo } {
+    WinTubo.tb_win_thumb_ready_seq()
+}
+
+pub fn thumb_inflight() -> i32 needs { WinTubo } {
+    WinTubo.tb_win_thumb_inflight()
+}
+
+pub fn thumb_prune(dir: str, max_files: u32) needs { WinTubo } {
+    let d = std.bytes.of_str(dir)
+    WinTubo.tb_win_thumb_prune(d.view_of(), max_files)
+}

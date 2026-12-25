@@ -15,4 +15,6 @@ if not exist build mkdir build
 call blood build tubo.app.main -o build\Tubo.exe --release --opt s --lto thin
 set "RC=%ERRORLEVEL%"
 if "%RC%"=="0" powershell -NoProfile -ExecutionPolicy Bypass -File "scripts\gui-subsystem.ps1" -Exe "build\Tubo.exe"
+rem Restore package.lock so WSL hashes stay clean.
+git checkout -- package.lock >nul 2>&1
 exit /b %RC%

@@ -2,8 +2,9 @@ Package {
     name: "tubo.app"
     version: "0.1.0"
     entry: "tubo.app.main"
+    ffi: .Some { value: Ffi { symbols: ["tb_win_*"] } }
     deps: [
-        Dep { name: "tubo", source: .Path { path: "../tubo" } }
+        Dep { name: "tubo", source: .Path { path: "../tubo" }, allow_ffi: true }
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
         Dep { name: "ui.app", source: .Blood, allow_ffi: true }
     ]

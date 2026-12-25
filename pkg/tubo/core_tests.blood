@@ -7,12 +7,16 @@ test "parsea una linea completa de yt-dlp" {
     assert v.views == "1234567"
     assert v.channel == "Rick Astley"
     assert v.title == "Never Gonna Give You Up"
+    assert !v.live
+    assert v.meta == "Rick Astley · 3:33 · 1,2 M vistas"
 }
 
 test "el titulo se lleva los tabuladores que sobren" {
     let .Some(v) = parse_line("abc12345678\tNA\tNA\tCanal\tUno\tDos\tTres") else { assert false; return }
     assert v.title == "Uno\tDos\tTres"
     assert is_live(v.duration)
+    assert v.live
+    assert v.meta == "Canal · EN VIVO"
 }
 
 test "rechaza lineas incompletas o vacias" {
@@ -52,6 +56,8 @@ test "clean_title saca emojis y colapsa espacios" {
     assert clean_title("Hola 🎧 mundo") == "Hola mundo"
     assert clean_title("  ✧ Lofi  Radio ✧ ") == "Lofi Radio"
     assert clean_title("Sin emojis: canción ñ") == "Sin emojis: canción ñ"
+    assert clean_title("   uno   dos   tres   ") == "uno dos tres"
+    assert clean_title("🎧🎧") == ""
 }
 
 test "watch_url y search_args" {
@@ -61,4 +67,107 @@ test "watch_url y search_args" {
     assert args.contains("--print-to-file")
     assert args.contains("--flat-playlist")
     assert args[args.len() - 1u64] == "tubo-search.txt"
+}
+
+test "extract_video_id soporta todos los formatos de URL" {
+    assert (extract_video_id("https://www.youtube.com/watch?v=dQw4w9WgXcQ") ?? "") == "dQw4w9WgXcQ"
+    assert (extract_video_id("https://youtube.com/watch?t=10&v=dQw4w9WgXcQ&list=PL123") ?? "") == "dQw4w9WgXcQ"
+    assert (extract_video_id("https://m.youtube.com/watch?v=rFZHOHl-L8A") ?? "") == "rFZHOHl-L8A"
+    assert (extract_video_id("https://music.youtube.com/watch?v=n61ULEU7CO0") ?? "") == "n61ULEU7CO0"
+    assert (extract_video_id("https://youtu.be/dQw4w9WgXcQ?si=xyz") ?? "") == "dQw4w9WgXcQ"
+    assert (extract_video_id("https://www.youtube.com/shorts/abc12345678") ?? "") == "abc12345678"
+    assert (extract_video_id("https://www.youtube.com/live/l_7e2ZamUpI?feature=share") ?? "") == "l_7e2ZamUpI"
+    assert (extract_video_id("https://www.youtube.com/embed/dQw4w9WgXcQ") ?? "") == "dQw4w9WgXcQ"
+    assert extract_video_id("lofi hip hop") is .None
+    assert extract_video_id("https://www.youtube.com/watch?v=short") is .None
+    assert extract_video_id("https://www.youtube.com/watch?v=too_long_video_id") is .None
+}
+
+test "parse_innertube_search parsea VOD, live y continuacion" {
+    let sample = """
+    {"contents":{"twoColumnSearchResultsRenderer":{"primaryContents":{"sectionListRenderer":{"contents":[
+      {"itemSectionRenderer":{"contents":[
+        {"videoRenderer":{"videoId":"aaa11111111","title":{"runs":[{"text":"Test 🎧 "},{"text":"VOD"}]},"ownerText":{"runs":[{"text":"Canal Uno"}]},"lengthText":{"simpleText":"12:34"},"viewCountText":{"simpleText":"2.759.867 visualizaciones"}}},
+        {"videoRenderer":{"videoId":"bbb22222222","title":{"simpleText":"Radio Live"},"ownerText":{"runs":[{"text":"Lofi"}]},"viewCountText":{"runs":[{"text":"500"},{"text":" viendo"}]}}},
+        {"videoRenderer":{"videoId":"aaa11111111","title":{"simpleText":"Duplicado"}}}
+      ]}},
+      {"continuationItemRenderer":{"continuationEndpoint":{"continuationCommand":{"token":"CONT_TOKEN_1"}}}}
+    ]}}}}}
+    """
+    let page = parse_innertube_search(sample)
+    assert page.videos.len() == 2
+    assert page.videos[0].id == "aaa11111111"
+    assert page.videos[0].title == "Test VOD"
+    assert page.videos[0].channel == "Canal Uno"
+    assert page.videos[0].duration == "12:34"
+    assert page.videos[0].views == "2759867"
+    assert !page.videos[0].live
+    assert page.videos[0].meta == "Canal Uno · 12:34 · 2,7 M vistas"
+    assert page.videos[1].id == "bbb22222222"
+    assert page.videos[1].live
+    assert page.videos[1].meta == "Lofi · EN VIVO"
+    assert page.continuation == "CONT_TOKEN_1"
+}
+
+test "parse_innertube_search maneja continuacion y JSON invalido" {
+    let cont_json = """
+    {"onResponseReceivedCommands":[{"appendContinuationItemsAction":{"continuationItems":[
+      {"itemSectionRenderer":{"contents":[
+        {"videoRenderer":{"videoId":"ccc33333333","title":{"simpleText":"Extra"},"longBylineText":{"runs":[{"text":"Canal Extra"}]},"lengthText":{"simpleText":"1:05"}}}
+      ]}},
+      {"continuationItemRenderer":{"continuationEndpoint":{"continuationCommand":{"token":"NEXT_2"}}}}
+    ]}}]}
+    """
+    let page = parse_innertube_search(cont_json)
+    assert page.videos.len() == 1
+    assert page.videos[0].id == "ccc33333333"
+    assert page.continuation == "NEXT_2"
+    let bad = parse_innertube_search("{no es json")
+    assert bad.videos.len() == 0
+    assert bad.continuation == ""
+}
+
+test "Quality, ytdl_format y format_time" {
+    assert Quality.label(.Q1080) == "1080p"
+    assert Quality.next(.Q1080) == .Q720
+    assert Quality.next(.Q720) == .Q1440
+    assert Quality.next(.Q1440) == .Audio
+    assert Quality.next(.Audio) == .Q1080
+    assert Quality.from_code("audio") == .Audio
+    assert ytdl_format(.Audio, true) == "bestaudio/best"
+    assert ytdl_format(.Q1080, false) == "b[ext=mp4][height<=?720]/b[height<=?720]/b"
+    assert ytdl_format(.Q1440, true).contains("1440")
+    assert format_time(-5) == "0:00"
+    assert format_time(7) == "0:07"
+    assert format_time(134) == "2:14"
+    assert format_time(3723) == "1:02:03"
+}
+
+test "History agrega sin duplicados, limita y serializa" {
+    let h = History.new()
+    h.add_query("uno")
+    h.add_query("dos")
+    h.add_query("uno")
+    assert h.queries.len() == 2
+    assert h.queries[0] == "uno"
+    assert h.queries[1] == "dos"
+    let v1 = make_video("id111111111", "T1", "C1", "1:00", "100")
+    let v2 = make_video("id222222222", "T2", "C2", "2:00", "200")
+    h.add_video(v1)
+    h.add_video(v2)
+    h.add_video(v1)
+    assert h.recent.len() == 2
+    assert h.recent[0].id == "id111111111"
+    h.quality = Quality.code(.Audio)
+    let raw = History.encode(h)
+    let back = History.decode(raw)
+    assert back.quality == "audio"
+    assert back.queries.len() == 2
+    assert back.recent.len() == 2
+    assert back.recent[0].title == "T1"
+    assert History.decode("invalido").queries.len() == 0
+}
+
+test "json_escape escapa caracteres especiales" {
+    assert json_escape("a\"b\\c\nd\te") == "a\\\"b\\\\c\\nd\\te"
 }

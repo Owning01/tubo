@@ -21,3 +21,10 @@ pub fn thumb_ph_text() -> ui.Color { ui.Color.srgb(0x55, 0x55, 0x55, 1.0) }
 pub fn bar() -> ui.Color { ui.Color.srgb(0x17, 0x17, 0x17, 1.0) }
 pub fn btn() -> ui.Color { ui.Color.srgb(0x2c, 0x2c, 0x2c, 1.0) }
 pub fn btn_hover() -> ui.Color { ui.Color.srgb(0x42, 0x42, 0x42, 1.0) }
+pub fn badge_bg() -> ui.Color { ui.Color.srgb(0x00, 0x00, 0x00, 0.80) }
+pub fn live_bg() -> ui.Color { ui.Color.srgb(0xcc, 0x00, 0x00, 0.92) }
+pub fn audio_bg() -> ui.Color { ui.Color.srgb(0x1f, 0x4d, 0x3a, 1.0) }
+pub fn audio_text() -> ui.Color { ui.Color.srgb(0x7e, 0xf2, 0xb8, 1.0) }
+pub fn pill_bg() -> ui.Color { ui.Color.srgb(0x22, 0x22, 0x22, 1.0) }
+pub fn pill_hover() -> ui.Color { ui.Color.srgb(0x34, 0x34, 0x34, 1.0) }
+pub fn seek_track() -> ui.Color { ui.Color.srgb(0x38, 0x38, 0x38, 1.0) }

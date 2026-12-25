@@ -1,19 +1,174 @@
 namespace tubo.core
 
-// Logica pura de Tubo: lo que imprime yt-dlp, los modelos y el formato.
+// Logica pura de Tubo: modelos, parser de YouTube InnerTube y yt-dlp,
+// extraccion de IDs de URL, calidad, historial y formato.
 // No tiene efectos: se prueba entera con `blood test` en WSL.
 
-/// Un resultado de busqueda de YouTube tal como lo entrega yt-dlp.
+/// Un resultado de busqueda de YouTube (InnerTube o yt-dlp).
+/// `meta` y `live` se precalculan al construir para no formatear en cada frame.
 pub struct Video {
     pub id: str
     pub title: str
     pub channel: str
     pub duration: str
     pub views: str
+    pub meta: str = ""
+    pub live: bool = false
 }
 
-/// Plantilla de --print. El titulo va ultimo porque es el unico campo que
-/// podria contener tabuladores.
+/// Pagina de resultados de busqueda (con token opcional para "Cargar mas").
+pub struct SearchPage {
+    pub videos: Vec<Video> = []
+    pub continuation: str = ""
+}
+
+/// Calidad elegida para reproducir en mpv.
+@derive(Copy, Eq, std.Show)
+pub enum Quality {
+    Q1080
+    Q720
+    Q1440
+    Audio
+}
+
+pub fn Quality.label(q: Quality) -> str {
+    match q {
+        .Q1080 => "1080p"
+        .Q720 => "720p"
+        .Q1440 => "1440p"
+        .Audio => "Audio"
+    }
+}
+
+pub fn Quality.code(q: Quality) -> str {
+    match q {
+        .Q1080 => "1080p"
+        .Q720 => "720p"
+        .Q1440 => "1440p"
+        .Audio => "audio"
+    }
+}
+
+pub fn Quality.from_code(s: str) -> Quality {
+    let t = std.text.trim(s)
+    if t == "720p" { return .Q720 }
+    if t == "1440p" { return .Q1440 }
+    if t == "audio" || t == "Audio" { return .Audio }
+    .Q1080
+}
+
+pub fn Quality.next(q: Quality) -> Quality {
+    match q {
+        .Q1080 => .Q720
+        .Q720 => .Q1440
+        .Q1440 => .Audio
+        .Audio => .Q1080
+    }
+}
+
+pub fn ytdl_format(q: Quality, has_ffmpeg: bool) -> str {
+    match q {
+        .Audio => "bestaudio/best"
+        .Q1440 => {
+            if has_ffmpeg {
+                "bestvideo[height<=?1440]+bestaudio/best[height<=?1440]/best"
+            } else {
+                "b[ext=mp4][height<=?720]/b[height<=?720]/b"
+            }
+        }
+        .Q1080 => {
+            if has_ffmpeg {
+                "bestvideo[height<=?1080]+bestaudio/best[height<=?1080]/best"
+            } else {
+                "b[ext=mp4][height<=?720]/b[height<=?720]/b"
+            }
+        }
+        .Q720 => {
+            if has_ffmpeg {
+                "bestvideo[height<=?720]+bestaudio/best[height<=?720]/best"
+            } else {
+                "b[ext=mp4][height<=?720]/b[height<=?720]/b"
+            }
+        }
+    }
+}
+
+/// Video guardado en el historial local.
+@derive(std.Json)
+pub struct RecentVideo {
+    pub id: str = ""
+    pub title: str = ""
+    pub channel: str = ""
+    pub duration: str = ""
+    pub views: str = ""
+}
+
+/// Estado persistido en %LOCALAPPDATA%\tubo\history.json.
+@derive(std.Json)
+pub struct History {
+    pub quality: str = "1080p"
+    pub queries: Vec<str> = []
+    pub recent: Vec<RecentVideo> = []
+}
+
+pub fn History.new() -> History {
+    History { quality: "1080p", queries: [], recent: [] }
+}
+
+pub fn History.add_query(mut h: History, q: str) {
+    let t = std.text.trim(q).clone()
+    if t.len() == 0 {
+        return
+    }
+    let next: Vec<str> = []
+    next.push(t.clone())
+    for item in h.queries {
+        if item != t && next.len() < 10u64 {
+            next.push(item.clone())
+        }
+    }
+    h.queries = move next
+}
+
+pub fn History.add_video(mut h: History, v: Video) {
+    if v.id.len() == 0 {
+        return
+    }
+    let next: Vec<RecentVideo> = []
+    next.push(RecentVideo {
+        id: v.id.clone()
+        title: v.title.clone()
+        channel: v.channel.clone()
+        duration: v.duration.clone()
+        views: v.views.clone()
+    })
+    for item in h.recent {
+        if item.id != v.id && next.len() < 12u64 {
+            next.push(RecentVideo {
+                id: item.id.clone()
+                title: item.title.clone()
+                channel: item.channel.clone()
+                duration: item.duration.clone()
+                views: item.views.clone()
+            })
+        }
+    }
+    h.recent = move next
+}
+
+pub fn History.encode(h: History) -> str {
+    std.json.encode<History>(h)
+}
+
+pub fn History.decode(text: str) -> History {
+    if text.trim().len() == 0 {
+        return History.new()
+    }
+    try { std.json.decode<History>(text)? } catch { std.json.Bad { .. } => History.new() }
+}
+
+/// Plantilla de --print para el fallback con yt-dlp. El titulo va ultimo
+/// porque es el unico campo que podria contener tabuladores.
 pub const PRINT_TEMPLATE: str = "%(id)s\t%(duration_string)s\t%(view_count)s\t%(channel)s\t%(title)s"
 
 pub const MAX_RESULTS: u64 = 20
@@ -25,6 +180,109 @@ pub fn watch_url(id: str) -> str {
 pub fn is_live(duration: str) -> bool {
     let d = std.text.trim(duration)
     d == "NA" || d.is_empty()
+}
+
+/// Construye un Video con `live` y `meta` ya precalculados.
+pub fn make_video(id: str, title: str, channel: str, duration: str, views: str) -> Video {
+    let live = is_live(duration)
+    let dur = if live { "" } else { std.text.trim(duration).clone() }
+    let meta = format_meta(channel, duration, views)
+    Video {
+        id: id.clone()
+        title: title.clone()
+        channel: channel.clone()
+        duration: dur
+        views: views.clone()
+        meta: meta
+        live: live
+    }
+}
+
+pub fn video_from_recent(r: RecentVideo) -> Video {
+    make_video(r.id, r.title, r.channel, r.duration, r.views)
+}
+
+priv fn is_id_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
+}
+
+pub fn is_valid_video_id(s: str) -> bool {
+    if s.len() != 11u64 {
+        return false
+    }
+    let bs: [u8] = s
+    for i in 0..11u64 {
+        if !is_id_byte(bs[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn take_id_prefix(s: str) -> Option<str> {
+    if s.len() < 11u64 {
+        return .None
+    }
+    let bs: [u8] = s
+    for i in 0..11u64 {
+        if !is_id_byte(bs[i]) {
+            return .None
+        }
+    }
+    if s.len() > 11u64 {
+        let next = bs[11u64]
+        if is_id_byte(next) {
+            return .None
+        }
+    }
+    .Some(s[0..11u64].clone())
+}
+
+/// Extrae el ID de 11 caracteres de una URL de YouTube (watch, youtu.be,
+/// shorts, live, embed, music/m.youtube.com).
+pub fn extract_video_id(input: str) -> Option<str> {
+    let raw = std.text.trim(input)
+    if raw.len() == 0 {
+        return .None
+    }
+    let s = raw.clone()
+    if s.starts_with("https://") {
+        s = s[8..s.len()].clone()
+    } else if s.starts_with("http://") {
+        s = s[7..s.len()].clone()
+    }
+    if s.starts_with("www.") {
+        s = s[4..s.len()].clone()
+    } else if s.starts_with("m.") {
+        s = s[2..s.len()].clone()
+    } else if s.starts_with("music.") {
+        s = s[6..s.len()].clone()
+    }
+    if s.starts_with("youtu.be/") {
+        return take_id_prefix(s[9..s.len()])
+    }
+    if !s.starts_with("youtube.com/") {
+        return .None
+    }
+    let path = s[12..s.len()]
+    if path.starts_with("shorts/") {
+        return take_id_prefix(path[7..path.len()])
+    }
+    if path.starts_with("live/") {
+        return take_id_prefix(path[5..path.len()])
+    }
+    if path.starts_with("embed/") {
+        return take_id_prefix(path[6..path.len()])
+    }
+    if path.starts_with("watch?") {
+        let q = path[6..path.len()]
+        if q.starts_with("v=") {
+            return take_id_prefix(q[2..q.len()])
+        }
+        let pos = try { q.find("&v=")? } catch { std.NotFound { .. } => return .None }
+        return take_id_prefix(q[(pos + 3u64)..q.len()])
+    }
+    .None
 }
 
 /// Argumentos de yt-dlp para buscar `query` sin descargar nada. El resultado
@@ -72,27 +330,27 @@ pub fn parse_line(line: str) -> Option<Video> {
     }
     let cleaned = clean_title(raw_title.clone())
     let title = if cleaned.len() > 0 { cleaned } else { raw_title }
-    .Some(Video { id: id, title: title, channel: channel, duration: duration, views: views })
+    .Some(make_video(id, title, channel, duration, views))
 }
 
 /// Codigo del caracter UTF-8 que empieza en `i` (len = 1..4).
-priv fn utf8_cp(s: str, i: u64, len: u64) -> u32 {
-    let b = s.byte(i)
+priv fn utf8_cp(bs: [u8], i: u64, len: u64) -> u32 {
+    let b = bs[i]
     if len == 1u64 {
         return b.to_u32()
     }
     if len == 2u64 {
-        let b1 = s.byte(i + 1u64) & 0x3Fu8
+        let b1 = bs[i + 1u64] & 0x3Fu8
         return ((b & 0x1Fu8).to_u32() << 6) | b1.to_u32()
     }
     if len == 3u64 {
-        let b1 = s.byte(i + 1u64) & 0x3Fu8
-        let b2 = s.byte(i + 2u64) & 0x3Fu8
+        let b1 = bs[i + 1u64] & 0x3Fu8
+        let b2 = bs[i + 2u64] & 0x3Fu8
         return ((b & 0x0Fu8).to_u32() << 12) | (b1.to_u32() << 6) | b2.to_u32()
     }
-    let b1 = s.byte(i + 1u64) & 0x3Fu8
-    let b2 = s.byte(i + 2u64) & 0x3Fu8
-    let b3 = s.byte(i + 3u64) & 0x3Fu8
+    let b1 = bs[i + 1u64] & 0x3Fu8
+    let b2 = bs[i + 2u64] & 0x3Fu8
+    let b3 = bs[i + 3u64] & 0x3Fu8
     ((b & 0x07u8).to_u32() << 18) | (b1.to_u32() << 12) | (b2.to_u32() << 6) | b3.to_u32()
 }
 
@@ -107,31 +365,38 @@ priv fn keep_cp(cp: u32) -> bool {
     true
 }
 
-/// Saca emojis y simbolos sin glifo del titulo y colapsa los espacios que quedan.
+/// Saca emojis y simbolos sin glifo del titulo y colapsa espacios en un solo paso O(N).
 pub fn clean_title(s: str) -> str {
+    let bs: [u8] = s
+    let n = bs.len
     let out = ""
-    let n = s.len()
     let i: u64 = 0
+    let pending_space = false
+    let wrote_any = false
     while i < n {
-        let b = s.byte(i)
+        let b = bs[i]
         let len: u64 = if b < 0x80u8 { 1u64 } else if b < 0xE0u8 { 2u64 } else if b < 0xF0u8 { 3u64 } else { 4u64 }
         if i + len > n {
             break
         }
-        let cp = utf8_cp(s, i, len)
-        if keep_cp(cp) {
-            out.push(s[i..(i + len)])
+        if b == ' ' || b == '\r' || b == '\n' {
+            if wrote_any {
+                pending_space = true
+            }
+        } else {
+            let cp = utf8_cp(bs, i, len)
+            if keep_cp(cp) {
+                if pending_space {
+                    out.push(" ")
+                    pending_space = false
+                }
+                out.push(s[i..(i + len)])
+                wrote_any = true
+            }
         }
         i += len
     }
-    loop {
-        let before = out.len()
-        out = out.replace("  ", " ")
-        if out.len() == before {
-            break
-        }
-    }
-    std.text.trim(out).clone()
+    out
 }
 
 /// Parsea toda la salida de yt-dlp (una linea por video).
@@ -144,6 +409,203 @@ pub fn parse_results(out: str) -> Vec<Video> {
         }
     }
     vids
+}
+
+/// Helpers para extraer campos del JSON de YouTube InnerTube.
+priv fn jget_obj_str(v: view std.json.Value, key: str) -> str {
+    match v.get_view(key) {
+        .Some(x) => match x.as_str() {
+            .Some(s) => s.clone()
+            .None => ""
+        }
+        .None => ""
+    }
+}
+
+priv fn jget_text(v: view std.json.Value) -> str {
+    match v.get_view("simpleText") {
+        .Some(st) => match st.as_str() {
+            .Some(s) => return s.clone()
+            .None => ()
+        }
+        .None => ()
+    }
+    match v.get_view("runs") {
+        .Some(runs) => match runs {
+            std.json.Value.List { items } => {
+                let out = ""
+                for i in 0..items.len() {
+                    let item = items.slice(i, i + 1u64)[0]
+                    let piece = jget_obj_str(item, "text")
+                    if piece.len() > 0 {
+                        out.push(piece)
+                    }
+                }
+                out
+            }
+            _ => ""
+        }
+        .None => ""
+    }
+}
+
+priv fn digits_only(s: str) -> str {
+    let bs: [u8] = s
+    let out = ""
+    for i in 0..bs.len {
+        let b = bs[i]
+        if b >= '0' && b <= '9' {
+            out.push(s[i..(i + 1u64)])
+        }
+    }
+    out
+}
+
+priv fn parse_video_renderer(vr: view std.json.Value) -> Option<Video> {
+    let id = jget_obj_str(vr, "videoId")
+    if id.len() == 0 {
+        return .None
+    }
+    let raw_title = match vr.get_view("title") {
+        .Some(t) => jget_text(t)
+        .None => ""
+    }
+    if raw_title.len() == 0 {
+        return .None
+    }
+    let cleaned = clean_title(raw_title.clone())
+    let title = if cleaned.len() > 0 { cleaned } else { raw_title }
+    let channel = match vr.get_view("ownerText") {
+        .Some(o) => jget_text(o)
+        .None => match vr.get_view("longBylineText") {
+            .Some(o) => jget_text(o)
+            .None => match vr.get_view("shortBylineText") {
+                .Some(o) => jget_text(o)
+                .None => ""
+            }
+        }
+    }
+    let duration = match vr.get_view("lengthText") {
+        .Some(l) => jget_text(l)
+        .None => ""
+    }
+    let raw_views = match vr.get_view("viewCountText") {
+        .Some(vw) => jget_text(vw)
+        .None => ""
+    }
+    let views = if is_live(duration) {
+        ""
+    } else {
+        digits_only(raw_views)
+    }
+    .Some(make_video(id, title, channel, duration, views))
+}
+
+priv fn collect_items(items: [std.json.Value], mut out: Vec<Video>, mut seen: Set<str>, mut cont: str) {
+    for i in 0..items.len {
+        let item = items[i]
+        match item.get_view("videoRenderer") {
+            .Some(vr) => {
+                match parse_video_renderer(vr) {
+                    .Some(v) => {
+                        if !seen.contains(v.id) {
+                            seen.insert(v.id.clone())
+                            out.push(v)
+                        }
+                    }
+                    .None => ()
+                }
+            }
+            .None => ()
+        }
+        match item.get_view("itemSectionRenderer") {
+            .Some(sec) => {
+                match sec.get_view("contents") {
+                    .Some(c) => match c {
+                        std.json.Value.List { items: inner } => {
+                            collect_items(inner.view_of(), mut out, mut seen, mut cont)
+                        }
+                        _ => ()
+                    }
+                    .None => ()
+                }
+            }
+            .None => ()
+        }
+        match item.get_view("continuationItemRenderer") {
+            .Some(ci) => {
+                match ci.get_view("continuationEndpoint") {
+                    .Some(ep) => match ep.get_view("continuationCommand") {
+                        .Some(cmd) => {
+                            let tok = jget_obj_str(cmd, "token")
+                            if tok.len() > 0 {
+                                cont = tok
+                            }
+                        }
+                        .None => ()
+                    }
+                    .None => ()
+                }
+            }
+            .None => ()
+        }
+    }
+}
+
+/// Parsea una respuesta JSON de YouTube InnerTube `/youtubei/v1/search`
+/// (tanto busqueda inicial como continuacion).
+pub fn parse_innertube_search(body: str) -> SearchPage {
+    let root = try { std.json.Value.parse(body)? } catch { std.json.Bad { .. } => return SearchPage {} }
+    let videos: Vec<Video> = []
+    let seen: Set<str> = Set.new()
+    let cont = ""
+    // Respuesta inicial.
+    match root.get_view("contents") {
+        .Some(c1) => match c1.get_view("twoColumnSearchResultsRenderer") {
+            .Some(c2) => match c2.get_view("primaryContents") {
+                .Some(c3) => match c3.get_view("sectionListRenderer") {
+                    .Some(c4) => match c4.get_view("contents") {
+                        .Some(list) => match list {
+                            std.json.Value.List { items } => {
+                                collect_items(items.view_of(), mut videos, mut seen, mut cont)
+                            }
+                            _ => ()
+                        }
+                        .None => ()
+                    }
+                    .None => ()
+                }
+                .None => ()
+            }
+            .None => ()
+        }
+        .None => ()
+    }
+    // Respuesta de continuacion.
+    match root.get_view("onResponseReceivedCommands") {
+        .Some(cmds) => match cmds {
+            std.json.Value.List { items: clist } => {
+                for i in 0..clist.len() {
+                    let cmd = clist.slice(i, i + 1u64)[0]
+                    match cmd.get_view("appendContinuationItemsAction") {
+                        .Some(act) => match act.get_view("continuationItems") {
+                            .Some(list) => match list {
+                                std.json.Value.List { items } => {
+                                    collect_items(items.view_of(), mut videos, mut seen, mut cont)
+                                }
+                                _ => ()
+                            }
+                            .None => ()
+                        }
+                        .None => ()
+                    }
+                }
+            }
+            _ => ()
+        }
+        .None => ()
+    }
+    SearchPage { videos: videos, continuation: cont }
 }
 
 /// Cuenta compacta: 4321 -> "4,3 K", 1234567 -> "1,2 M".
@@ -164,6 +626,21 @@ pub fn compact_count(n: u64) -> str {
         let s = ""
         std.text.push_u64(mut s, n)
         s
+    }
+}
+
+/// Formatea segundos como "m:ss" o "h:mm:ss".
+pub fn format_time(secs: i64) -> str {
+    let s = if secs < 0i64 { 0u64 } else { secs.to_u64() }
+    let h = s / 3600u64
+    let m = (s % 3600u64) / 60u64
+    let rem = s % 60u64
+    let ss = if rem < 10u64 { "0${rem}" } else { "${rem}" }
+    if h > 0u64 {
+        let mm = if m < 10u64 { "0${m}" } else { "${m}" }
+        "${h}:${mm}:${ss}"
+    } else {
+        "${m}:${ss}"
     }
 }
 
@@ -201,6 +678,31 @@ pub fn format_meta(channel: str, duration: str, views: str) -> str {
         }
         out.push(v)
         out.push(" vistas")
+    }
+    out
+}
+
+/// Escapa una cadena para incluirla dentro de comillas JSON.
+pub fn json_escape(s: str) -> str {
+    let bs: [u8] = s
+    let out = ""
+    for i in 0..bs.len {
+        let b = bs[i]
+        if b == '"' {
+            out.push("\\\"")
+        } else if b == '\\' {
+            out.push("\\\\")
+        } else if b == '\n' {
+            out.push("\\n")
+        } else if b == '\r' {
+            out.push("\\r")
+        } else if b == '\t' {
+            out.push("\\t")
+        } else if b < 0x20u8 {
+            out.push(" ")
+        } else {
+            out.push(s[i..(i + 1u64)])
+        }
     }
     out
 }

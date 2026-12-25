@@ -4,4 +4,11 @@ Package {
     deps: [
         Dep { name: "image", source: .Blood, caps: [] }
     ]
+    ffi: .Some { value: Ffi {
+        symbols: ["tb_win_*"]
+        windows: Link {
+            c_sources: ["win_tubo.c"]
+            libs: ["winhttp", "kernel32", "user32"]
+        }
+    } }
 }
