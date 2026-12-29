@@ -1,0 +1,64 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 180 180" width="180" height="180" role="img" aria-label="Tubo">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ff2442"/>
+      <stop offset="55%" stop-color="#c90022"/>
+      <stop offset="100%" stop-color="#6e0014"/>
+    </linearGradient>
+    <linearGradient id="drop" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#e00028"/>
+      <stop offset="65%" stop-color="#9e001b"/>
+      <stop offset="100%" stop-color="#5a000f"/>
+    </linearGradient>
+    <linearGradient id="gloss" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.30"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0.0"/>
+    </linearGradient>
+    <filter id="shadow" x="-15%" y="-15%" width="130%" height="140%">
+      <feDropShadow dx="0" dy="8" stdDeviation="8" flood-color="#5a000f" flood-opacity="0.45"/>
+    </filter>
+  </defs>
+
+  <g filter="url(#shadow)">
+    <!-- Gota de sangre integrada (base YouTube + gotas) -->
+    <path d="M52 28
+             H128
+             C150 28 164 42 164 64
+             V96
+             C164 118 150 132 128 132
+             H120
+             C114 132 111 136 111 142
+             C111 151 119 156 119 162
+             C119 168 114 172 108 172
+             C102 172 97 168 97 162
+             C97 156 104 150 104 142
+             C104 136 101 132 95 132
+             H76
+             C71 132 68 136 68 141
+             C68 146 72 149 72 153
+             C72 157 69 160 65 160
+             C61 160 58 157 58 153
+             C58 149 62 146 62 141
+             C62 136 59 132 54 132
+             H52
+             C30 132 16 118 16 96
+             V64
+             C16 42 30 28 52 28 Z"
+          fill="url(#bg)"/>
+
+    <!-- Gota pequeña suelta -->
+    <path d="M138 140 C138 140 146 151 146 157 C146 162 142.4 165.5 138 165.5 C133.6 165.5 130 162 130 157 C130 151 138 140 138 140 Z"
+          fill="url(#drop)"/>
+
+    <!-- Reflejo superior sutil -->
+    <path d="M52 34 H128 C146 34 158 45 158 63 V74 C122 86 58 86 22 74 V63 C22 45 34 34 52 34 Z"
+          fill="url(#gloss)"/>
+
+    <!-- Reflejos en gotas -->
+    <ellipse cx="105.2" cy="159.5" rx="2.1" ry="4.2" fill="#ffffff" fill-opacity="0.32" transform="rotate(-12 105.2 159.5)"/>
+    <ellipse cx="135.8" cy="155.5" rx="1.6" ry="3.2" fill="#ffffff" fill-opacity="0.32" transform="rotate(-12 135.8 155.5)"/>
+
+    <!-- Triángulo Play blanco -->
+    <path d="M74 58 L120 80 L74 102 Z" fill="#ffffff" stroke="#ffffff" stroke-width="5" stroke-linejoin="round"/>
+  </g>
+</svg>
