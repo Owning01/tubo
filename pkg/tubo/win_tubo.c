@@ -1979,10 +1979,27 @@ int32_t tb_win_init_window(void) {
     if (!h) return 0;
     if (!g_tb_icon_set) {
         g_tb_icon_set = 1;
-        HICON big = tb_make_logo_icon(32);
-        HICON sml = tb_make_logo_icon(16);
-        if (big) SendMessageW(h, WM_SETICON, ICON_BIG, (LPARAM)big);
-        if (sml) SendMessageW(h, WM_SETICON, ICON_SMALL, (LPARAM)sml);
+        HINSTANCE hi = GetModuleHandleW(NULL);
+        int cx_big = GetSystemMetrics(SM_CXICON);
+        int cy_big = GetSystemMetrics(SM_CYICON);
+        int cx_sml = GetSystemMetrics(SM_CXSMICON);
+        int cy_sml = GetSystemMetrics(SM_CYSMICON);
+        if (cx_big <= 0) cx_big = 32;
+        if (cy_big <= 0) cy_big = 32;
+        if (cx_sml <= 0) cx_sml = 16;
+        if (cy_sml <= 0) cy_sml = 16;
+        HICON big = (HICON)LoadImageW(hi, MAKEINTRESOURCEW(1), IMAGE_ICON, cx_big, cy_big, LR_DEFAULTCOLOR);
+        HICON sml = (HICON)LoadImageW(hi, MAKEINTRESOURCEW(1), IMAGE_ICON, cx_sml, cy_sml, LR_DEFAULTCOLOR);
+        if (!big) big = tb_make_logo_icon(cx_big);
+        if (!sml) sml = tb_make_logo_icon(cx_sml);
+        if (big) {
+            SendMessageW(h, WM_SETICON, ICON_BIG, (LPARAM)big);
+            SetClassLongPtrW(h, GCLP_HICON, (LONG_PTR)big);
+        }
+        if (sml) {
+            SendMessageW(h, WM_SETICON, ICON_SMALL, (LPARAM)sml);
+            SetClassLongPtrW(h, GCLP_HICONSM, (LONG_PTR)sml);
+        }
     }
     if (!g_tb_subclassed) {
         g_tb_orig_wndproc = (WNDPROC)SetWindowLongPtrW(h, GWLP_WNDPROC, (LONG_PTR)tb_main_wndproc);

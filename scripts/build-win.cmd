@@ -15,4 +15,5 @@ if not exist build mkdir build
 call blood build tubo.app.main -o build\Tubo.exe --release --opt s --lto thin
 set "RC=%ERRORLEVEL%"
 if "%RC%"=="0" powershell -NoProfile -ExecutionPolicy Bypass -File "scripts\gui-subsystem.ps1" -Exe "build\Tubo.exe"
+if "%RC%"=="0" if exist "assets\tubo.ico" powershell -NoProfile -ExecutionPolicy Bypass -File "scripts\set-icon.ps1" -Exe "build\Tubo.exe" -Ico "assets\tubo.ico"
 exit /b %RC%
