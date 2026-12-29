@@ -21,13 +21,31 @@ pub fn box_at<Msg>(mut v: ui.View<Msg>, key: str, x: f32, y: f32, w: f32, h: f32
     })
 }
 
-/// Caja fija en (x, y) cuyo on_input queda en la caja misma (no en el wrapper).
-pub fn input_box<Msg>(mut v: ui.View<Msg>, key: str, x: f32, y: f32, w: f32, h: f32, style: ui.StyleId, send: |move ui.InputEvent| -> ui.Reply<Msg>) {
+/// Caja fija clickeable en (x, y) de tamano (w, h). El hit-box y hover quedan
+/// sobre la caja interna `"b"` (NO sobre el wrapper con padding).
+pub fn click_box<Msg>(mut v: ui.View<Msg>, key: str, x: f32, y: f32, w: f32, h: f32, style: ui.StyleId, move msg: Msg) -> bool {
     let pad = ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 }
-    v.col(key, ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, pad }, { mut v =>
-        v.col("b", ui.Box { w: ui.Sizing.Fixed { pt: w }, h: ui.Sizing.Fixed { pt: h }, style: style }, |mut _v| ())
-        v.on_input(send)
-    })
+    let g = v.open_col(key, ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, pad })
+    let b_id = v.scope_id().child("b")
+    let hot = v.is_hovered(b_id)
+    let gb = v.open_col("b", ui.Box { w: ui.Sizing.Fixed { pt: w }, h: ui.Sizing.Fixed { pt: h }, style: style })
+    v.on_click(move msg)
+    v.end(move gb)
+    v.end(move g)
+    hot
+}
+
+/// Caja fija en (x, y) cuyo on_input queda en la caja misma (no en el wrapper).
+pub fn input_box<Msg>(mut v: ui.View<Msg>, key: str, x: f32, y: f32, w: f32, h: f32, style: ui.StyleId, send: |move ui.InputEvent| -> ui.Reply<Msg>) -> bool {
+    let pad = ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 }
+    let g = v.open_col(key, ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, pad })
+    let b_id = v.scope_id().child("b")
+    let hot = v.is_hovered(b_id)
+    let gb = v.open_col("b", ui.Box { w: ui.Sizing.Fixed { pt: w }, h: ui.Sizing.Fixed { pt: h }, style: style })
+    v.end(move gb)
+    v.on_input(send)
+    v.end(move g)
+    hot
 }
 
 /// Imagen subida (ui.ImageId) en (x, y) de tamano (w, h) dentro de un stack.
@@ -91,6 +109,8 @@ pub fn fit<Msg>(mut v: ui.View<Msg>, text: str, size: f32, face: u8, max_w: f32)
     if full <= max_w {
         return text.clone()
     }
+    let ell_w = v.measure_text("…", font)
+    let avail = (max_w - ell_w).max(0.0)
     let n = text.len()
     let lo: u64 = 0
     let hi: u64 = n
@@ -106,7 +126,7 @@ pub fn fit<Msg>(mut v: ui.View<Msg>, text: str, size: f32, face: u8, max_w: f32)
         }
         let piece = text[0..cut]
         let w = v.measure_text(piece, font)
-        if w <= max_w {
+        if w <= avail {
             lo = cut
         } else {
             if cut == 0 || cut <= lo {

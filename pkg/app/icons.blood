@@ -24,10 +24,12 @@ pub enum Icon {
     Check
     ChevronRight
     ChevronLeft
+    Plus
+    Download
+    Folder
 }
 
 priv const TAU: f32 = 6.2831855
-priv const PI: f32 = 3.1415927
 
 priv fn st(ink: ui.Color, w: f32) -> ui.canvas.StrokeStyle {
     ui.canvas.StrokeStyle { width: w, ink: ink, caps: ui.CAP_ROUND, ..ui.canvas.StrokeStyle.plain(ink) }
@@ -268,14 +270,44 @@ pub fn paint(mut c: ui.canvas.Ctx, size: f32, icon: Icon, color: ui.Color, weigh
             ln(mut c, cx + 0.20 * s, cy - 0.42 * s, cx - 0.24 * s, cy, ink)
             ln(mut c, cx - 0.24 * s, cy, cx + 0.20 * s, cy + 0.42 * s, ink)
         }
+        .Plus => {
+            let o = 0.50 * s
+            ln(mut c, cx - o, cy, cx + o, cy, ink)
+            ln(mut c, cx, cy - o, cx, cy + o, ink)
+        }
+        .Download => {
+            // Flecha hacia abajo + bandeja inferior.
+            ln(mut c, cx, cy - 0.62 * s, cx, cy + 0.24 * s, ink)
+            ln(mut c, cx - 0.38 * s, cy - 0.12 * s, cx, cy + 0.26 * s, ink)
+            ln(mut c, cx + 0.38 * s, cy - 0.12 * s, cx, cy + 0.26 * s, ink)
+            ln(mut c, cx - 0.62 * s, cy + 0.42 * s, cx - 0.62 * s, cy + 0.62 * s, ink)
+            ln(mut c, cx - 0.62 * s, cy + 0.62 * s, cx + 0.62 * s, cy + 0.62 * s, ink)
+            ln(mut c, cx + 0.62 * s, cy + 0.62 * s, cx + 0.62 * s, cy + 0.42 * s, ink)
+        }
+        .Folder => {
+            let x0 = cx - 0.68 * s
+            let x1 = cx + 0.68 * s
+            let y0 = cy - 0.46 * s
+            let y1 = cy + 0.46 * s
+            ln(mut c, x0, y0, cx - 0.18 * s, y0, ink)
+            ln(mut c, cx - 0.18 * s, y0, cx - 0.02 * s, y0 + 0.18 * s, ink)
+            ln(mut c, cx - 0.02 * s, y0 + 0.18 * s, x1, y0 + 0.18 * s, ink)
+            ln(mut c, x1, y0 + 0.18 * s, x1, y1, ink)
+            ln(mut c, x1, y1, x0, y1, ink)
+            ln(mut c, x0, y1, x0, y0, ink)
+        }
     }
 }
 
 /// Logo estilo YouTube: píldora roja redondeada con triángulo blanco + "Tubo".
 pub fn draw_logo<Msg>(mut v: ui.View<Msg>, x: f32, y: f32, move msg: Msg) {
-    let plain = v.style(ui.Style.plain())
-    tubo.app.uix.box_at(mut v, "logo-hit", x, y, 96.0, 32.0, plain, |mut _v| ())
-    v.on_click(move msg)
+    let st = v.style(
+        ui.Style.plain()
+            .with_radius(8.0)
+            .with_hover_bg(tubo.app.theme.hover())
+            .with_pressed_bg(tubo.app.theme.selected()),
+    )
+    let _ = tubo.app.uix.click_box(mut v, "logo-hit", x - 4.0, y, 104.0, 32.0, st, move msg)
     let pill = v.style(ui.Style.plain().with_bg(tubo.app.theme.yt_red()).with_radius(6.0))
     tubo.app.uix.rect_at(mut v, "logo-pill", x, y + 5.5, 30.0, 21.0, pill)
     tubo.app.uix.canvas_at(mut v, "logo-tri", x, y + 5.5, 30.0, 21.0, |mut c| {

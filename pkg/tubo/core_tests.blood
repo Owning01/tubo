@@ -352,3 +352,258 @@ test "History decode preserva volume y aplica default 100" {
     assert speed_mpv_str(150i64) == "1.5"
     assert speed_options().len() == 8u64
 }
+
+test "video_from_recent no marca VOD sin duracion como EN VIVO y usa duration_secs" {
+    let r = RecentVideo {
+        id: "vod12345678"
+        title: "Mi VOD"
+        channel: "Canal X"
+        duration: ""
+        views: "1200"
+        resume_secs: 120i64
+        duration_secs: 600i64
+        watch_count: 1u64
+    }
+    let v = video_from_recent(r)
+    assert !v.live
+    assert v.duration == "10:00"
+    assert !v.meta.contains("EN VIVO")
+    assert v.meta == "Canal X · 10:00 · 1,2 K vistas"
+
+    let rl = RecentVideo {
+        id: "liv12345678"
+        title: "En directo"
+        channel: "Radio"
+        duration: "NA"
+        views: ""
+        resume_secs: 0i64
+        duration_secs: 0i64
+        watch_count: 1u64
+    }
+    let vl = video_from_recent(rl)
+    assert vl.live
+    assert vl.meta == "Radio · EN VIVO"
+}
+
+test "format_meta_ex y History.progress_for" {
+    assert format_meta_ex("Canal", "", "5000", false) == "Canal · 5,0 K vistas"
+    assert format_meta_ex("Canal", "", "", false) == "Canal"
+    assert format_meta_ex("Canal", "", "", true) == "Canal · EN VIVO"
+
+    let h = History.new()
+    h.add_video(make_video("prg12345678", "Progreso", "C", "10:00", "100"))
+    h.update_progress("prg12345678", 185i64, 600i64)
+    let p = h.progress_for("prg12345678")
+    assert p.0 == 185i64
+    assert p.1 == 600i64
+    let miss = h.progress_for("noexiste111")
+    assert miss.0 == 0i64
+    assert miss.1 == 0i64
+}
+
+test "parse_lockup_view_model sin badge de duracion no es live" {
+    let sample = """
+    {"contents":{"twoColumnWatchNextResults":{
+      "secondaryResults":{"secondaryResults":{"results":[
+        {"lockupViewModel":{"contentId":"noBadge1234","metadata":{"lockupMetadataViewModel":{"title":{"content":"Video sin badge"},"metadata":{"contentMetadataViewModel":{"metadataRows":[{"metadataParts":[{"text":{"content":"Canal Z"}}]},{"metadataParts":[{"text":{"content":"42\\u00A0K"}}]}]}}}}}}
+      ]}}
+    }}}
+    """
+    let page = parse_innertube_next(sample)
+    assert page.related.len() == 1u64
+    assert !page.related[0].live
+    assert page.related[0].duration == ""
+    assert !page.related[0].meta.contains("EN VIVO")
+    assert page.related[0].meta == "Canal Z · 42 K vistas"
+}
+
+test "History.decode clampea volume y speed_pct fuera de rango" {
+    let raw = "{\"quality\":\"1080p\",\"volume\":999,\"audio_boost\":true,\"speed_pct\":10,\"queries\":[],\"recent\":[]}"
+    let h = History.decode(raw)
+    assert h.volume == 150i64
+    assert h.speed_pct == 100i64
+    let raw2 = "{\"quality\":\"1080p\",\"volume\":-5,\"audio_boost\":false,\"speed_pct\":500,\"queries\":[],\"recent\":[]}"
+    let h2 = History.decode(raw2)
+    assert h2.volume == 0i64
+    assert h2.speed_pct == 100i64
+}
+
+test "audio_mpv_params evita clipping manteniendo volume <= 100 y limitador" {
+    let p0 = audio_mpv_params(0i64, false)
+    assert p0.0 == 0i64
+    assert p0.1 == ""
+    let p100 = audio_mpv_params(100i64, false)
+    assert p100.0 == 100i64
+    assert p100.1 == ""
+    let p100b = audio_mpv_params(100i64, true)
+    assert p100b.0 == 100i64
+    assert p100b.1 == "lavfi=[volume=6.0dB,alimiter=limit=0.95:attack=5:release=50:level=0]"
+    let p150 = audio_mpv_params(150i64, false)
+    assert p150.0 == 100i64
+    assert p150.1 == "lavfi=[volume=6.0dB,alimiter=limit=0.95:attack=5:release=50:level=0]"
+    let p150b = audio_mpv_params(150i64, true)
+    assert p150b.0 == 100i64
+    assert p150b.1 == "lavfi=[volume=12.0dB,alimiter=limit=0.95:attack=5:release=50:level=0]"
+    let phi = audio_mpv_params(999i64, true)
+    assert phi.0 == 100i64
+    assert phi.1 == "lavfi=[volume=12.0dB,alimiter=limit=0.95:attack=5:release=50:level=0]"
+    let plo = audio_mpv_params(-20i64, false)
+    assert plo.0 == 0i64
+    assert plo.1 == ""
+}
+
+test "unmute_restore_volume restaura volumen util cuando estaba en 0%" {
+    assert unmute_restore_volume(0i64, 80i64) == 80i64
+    assert unmute_restore_volume(0i64, 0i64) == 50i64
+    assert unmute_restore_volume(60i64, 80i64) == 60i64
+    assert unmute_restore_volume(200i64, 80i64) == 150i64
+}
+
+test "History remove y clear de queries y favorites" {
+    let h = History.new()
+    h.add_query("uno")
+    h.add_query("dos")
+    h.add_query("tres")
+    h.remove_query("dos")
+    assert h.queries.len() == 2u64
+    assert h.queries[0] == "tres"
+    assert h.queries[1] == "uno"
+    h.clear_queries()
+    assert h.queries.len() == 0u64
+
+    let v1 = make_video("fav11111111", "Fav 1", "C", "1:00", "")
+    let v2 = make_video("fav22222222", "Fav 2", "C", "2:00", "")
+    let _ = h.toggle_favorite(v1)
+    let _ = h.toggle_favorite(v2)
+    assert h.favorites.len() == 2u64
+    h.remove_favorite("fav22222222")
+    assert h.favorites.len() == 1u64
+    assert h.favorites[0].id == "fav11111111"
+    h.clear_favorites()
+    assert h.favorites.len() == 0u64
+}
+
+test "parse_ytdlp_probe extrae resoluciones, doblajes y subtitulos" {
+    let sample = """
+    {"id":"abc12345678","title":"Video Demo","duration":125,"formats":[
+      {"vcodec":"avc1.640028","acodec":"none","height":1080},
+      {"vcodec":"vp9","acodec":"none","height":720},
+      {"vcodec":"av01","acodec":"none","height":2160},
+      {"vcodec":"none","acodec":"opus","language":"es-419","format_note":"Spanish (Latin America)"},
+      {"vcodec":"none","acodec":"opus","language":"en","format_note":"English original"}
+    ],"subtitles":{"es":[{"ext":"vtt"}],"en":[{"ext":"vtt"}]},"automatic_captions":{"pt":[{"ext":"vtt"}],"live_chat":[]}}
+    """
+    let info = parse_ytdlp_probe(sample)
+    assert info.video_id == "abc12345678"
+    assert info.title == "Video Demo"
+    assert info.duration_secs == 125i64
+    assert info.heights.len() == 3u64
+    assert info.heights[0] == 2160i64
+    assert info.heights[1] == 1080i64
+    assert info.heights[2] == 720i64
+    assert info.audio_langs.len() == 2u64
+    assert info.audio_langs[0].code == "es-419"
+    assert info.audio_langs[1].code == "en"
+    assert info.audio_langs[1].label.contains("Orig")
+    assert info.sub_langs.len() == 2u64
+    assert info.auto_sub_langs.len() == 1u64
+}
+
+test "build_download_args soporta video+doblaje+subs, audio y clip" {
+    let opts = DlOptions {
+        mode: .VideoAudio
+        video_q: .Q720
+        video_fmt: .Mkv
+        prefer_h264: true
+        audio_lang: "es"
+        sub_mode: .Both
+        sub_lang: "es"
+        sub_fmt: .Srt
+        embed_subs: true
+        embed_thumb: true
+        embed_meta: true
+        embed_chapters: true
+        sponsorblock: true
+        clip_enabled: true
+        clip_start: "0:15"
+        clip_end: "1:30"
+        save_dir: "C:\\Downloads"
+        filename_tmpl: "%(title)s.%(ext)s"
+    }
+    let args = build_download_args("https://www.youtube.com/watch?v=abc12345678", opts, "C:\\bin\\ffmpeg.exe")
+    assert args.contains("--merge-output-format")
+    assert args.contains("mkv")
+    assert args.contains("--write-subs")
+    assert args.contains("--write-auto-subs")
+    assert args.contains("--embed-subs")
+    assert args.contains("--embed-thumbnail")
+    assert args.contains("--embed-metadata")
+    assert args.contains("--embed-chapters")
+    assert args.contains("--sponsorblock-remove")
+    assert args.contains("--download-sections")
+    assert args.contains("*0:15-1:30")
+    assert args.contains("bestvideo[vcodec^=avc1][height<=?720]/bestvideo[height<=?720]+bestaudio[language=es]/bestaudio[language^=es]/bestaudio/best[height<=?720]/best")
+
+    let aopts = DlOptions { mode: .AudioOnly, audio_fmt: .Mp3, audio_q: .Q192, audio_lang: "en" }
+    let aargs = build_download_args("https://www.youtube.com/watch?v=abc12345678", aopts, "")
+    assert aargs.contains("-x")
+    assert aargs.contains("--audio-format")
+    assert aargs.contains("mp3")
+    assert aargs.contains("--audio-quality")
+    assert aargs.contains("192K")
+    assert !aargs.contains("--embed-subs")
+
+    let sopts = DlOptions { mode: .SubsOnly, sub_mode: .Manual, sub_lang: "all", sub_fmt: .Vtt }
+    let sargs = build_download_args("https://www.youtube.com/watch?v=abc12345678", sopts, "")
+    assert sargs.contains("--skip-download")
+    assert sargs.contains("--write-subs")
+    assert sargs.contains("all")
+    assert sargs.contains("vtt")
+}
+
+test "parse_dl_progress parsea porcentaje y etapas" {
+    let .Some(p1) = parse_dl_progress("TBPROG| 42.3%| 5.2MiB/s|00:12") else { assert false; return }
+    assert p1.0 == 423
+    assert p1.1 == "42.3% · 5.2MiB/s · ETA 00:12"
+    let .Some(p2) = parse_dl_progress("[Merger] Merging formats into \"x.mp4\"") else { assert false; return }
+    assert p2.0 == 950
+    assert parse_dl_progress("linea cualquiera") is .None
+}
+
+test "SubStyle clamp, border_style, back_color y persistencia en History" {
+    let d = SubStyle.default()
+    assert d.font == "Segoe UI"
+    assert d.size == 42i64
+    assert SubStyle.border_style(d) == "background-box"
+    assert SubStyle.back_color(d) == "#CC000000"
+
+    let none_s = SubStyle { bg_mode: "none", ..SubStyle.default() }
+    assert SubStyle.border_style(none_s) == "outline-and-shadow"
+    let line_s = SubStyle { bg_mode: "line", ..SubStyle.default() }
+    assert SubStyle.border_style(line_s) == "opaque-box"
+
+    let bad = SubStyle { font: "", size: 999i64, color: "bad", bg_mode: "weird", border_size: -3i64, shadow_offset: 50i64, bold: true, pos: 0i64, margin_y: 999i64, slang: "" }
+    let cl = SubStyle.clamp(bad)
+    assert cl.font == "Segoe UI"
+    assert cl.size == 110i64
+    assert cl.color == "#FFFFFFFF"
+    assert cl.bg_mode == "box"
+    assert cl.border_size == 0i64
+    assert cl.shadow_offset == 6i64
+    assert cl.bold
+    assert cl.pos == 5i64
+    assert cl.margin_y == 120i64
+    assert cl.slang == "es,es-419,en"
+
+    assert cycle_str(sub_colors(), "#FFFFFFFF") == "#FFFFE033"
+    assert cycle_i64(sub_sizes(), 88i64) == 28i64
+
+    let h = History.new()
+    h.sub_style = SubStyle { font: "Arial", size: 62i64, color: "#FFFFE033", bg_mode: "solid", bold: true, ..SubStyle.default() }
+    let back = History.decode(History.encode(h))
+    assert back.sub_style.font == "Arial"
+    assert back.sub_style.size == 62i64
+    assert back.sub_style.color == "#FFFFE033"
+    assert back.sub_style.bg_mode == "solid"
+    assert back.sub_style.bold
+}

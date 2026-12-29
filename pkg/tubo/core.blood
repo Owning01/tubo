@@ -159,6 +159,34 @@ pub fn speed_options() -> Vec<i64> {
     [25i64, 50i64, 75i64, 100i64, 125i64, 150i64, 175i64, 200i64]
 }
 
+/// Convierte volumen (0..=150) y refuerzo (+6 dB) en parametros seguros para mpv.
+/// Nunca supera `--volume=100` para que la ganancia cubica de mpv no corra despues
+/// del limitador y produzca clipping digital.
+pub fn audio_mpv_params(volume_pct: i64, boost: bool) -> (i64, str) {
+    let v = if volume_pct < 0i64 { 0i64 } else if volume_pct > 150i64 { 150i64 } else { volume_pct }
+    let mpv_vol = if v > 100i64 { 100i64 } else { v }
+    let extra_t = if v > 100i64 { (v - 100i64) * 12i64 / 10i64 } else { 0i64 }
+    let boost_t = if boost { 60i64 } else { 0i64 }
+    let total_t = extra_t + boost_t
+    if total_t == 0i64 {
+        return (mpv_vol, "")
+    }
+    let whole = total_t / 10i64
+    let frac = total_t % 10i64
+    (mpv_vol, "lavfi=[volume=${whole}.${frac}dB,alimiter=limit=0.95:attack=5:release=50:level=0]")
+}
+
+/// Volumen a restaurar al desmutear, evitando quedarse en silencio si estaba en 0%.
+pub fn unmute_restore_volume(current_vol: i64, last_nonzero: i64) -> i64 {
+    if current_vol > 0i64 {
+        return if current_vol > 150i64 { 150i64 } else { current_vol }
+    }
+    if last_nonzero > 0i64 {
+        return if last_nonzero > 150i64 { 150i64 } else { last_nonzero }
+    }
+    50i64
+}
+
 /// Video guardado en el historial local o en favoritos.
 @derive(std.Json)
 pub struct RecentVideo {
@@ -172,6 +200,166 @@ pub struct RecentVideo {
     pub watch_count: u64 = 1
 }
 
+/// Configuracion visual y de idioma de los subtitulos en mpv.
+@derive(std.Json)
+pub struct SubStyle {
+    pub font: str = "Segoe UI"
+    pub size: i64 = 42
+    pub color: str = "#FFFFFFFF"
+    pub bg_mode: str = "box"
+    pub border_size: i64 = 2
+    pub shadow_offset: i64 = 1
+    pub bold: bool = false
+    pub pos: i64 = 100
+    pub margin_y: i64 = 30
+    pub slang: str = "es,es-419,en"
+}
+
+pub fn SubStyle.default() -> SubStyle {
+    SubStyle {}
+}
+
+pub fn SubStyle.clone_s(st: SubStyle) -> SubStyle {
+    SubStyle {
+        font: st.font.clone()
+        size: st.size
+        color: st.color.clone()
+        bg_mode: st.bg_mode.clone()
+        border_size: st.border_size
+        shadow_offset: st.shadow_offset
+        bold: st.bold
+        pos: st.pos
+        margin_y: st.margin_y
+        slang: st.slang.clone()
+    }
+}
+
+pub fn SubStyle.clamp(st: SubStyle) -> SubStyle {
+    let sz = if st.size < 18i64 { 18i64 } else if st.size > 110i64 { 110i64 } else { st.size }
+    let bs = if st.border_size < 0i64 { 0i64 } else if st.border_size > 8i64 { 8i64 } else { st.border_size }
+    let sh = if st.shadow_offset < 0i64 { 0i64 } else if st.shadow_offset > 6i64 { 6i64 } else { st.shadow_offset }
+    let po = if st.pos < 5i64 { 5i64 } else if st.pos > 100i64 { 100i64 } else { st.pos }
+    let my = if st.margin_y < 0i64 { 0i64 } else if st.margin_y > 120i64 { 120i64 } else { st.margin_y }
+    let f = if std.text.trim(st.font).len() > 0u64 { st.font.clone() } else { "Segoe UI" }
+    let c = if st.color.starts_with("#") && st.color.len() == 9u64 { st.color.clone() } else { "#FFFFFFFF" }
+    let bm = if st.bg_mode == "none" || st.bg_mode == "semi" || st.bg_mode == "box" || st.bg_mode == "solid" || st.bg_mode == "line" {
+        st.bg_mode.clone()
+    } else {
+        "box"
+    }
+    let sl = if std.text.trim(st.slang).len() > 0u64 { st.slang.clone() } else { "es,es-419,en" }
+    SubStyle { font: f, size: sz, color: c, bg_mode: bm, border_size: bs, shadow_offset: sh, bold: st.bold, pos: po, margin_y: my, slang: sl }
+}
+
+pub fn SubStyle.border_style(st: SubStyle) -> str {
+    if st.bg_mode == "none" {
+        "outline-and-shadow"
+    } else if st.bg_mode == "line" {
+        "opaque-box"
+    } else {
+        "background-box"
+    }
+}
+
+pub fn SubStyle.back_color(st: SubStyle) -> str {
+    if st.bg_mode == "none" { "#80000000" }
+    else if st.bg_mode == "semi" { "#8C000000" }
+    else if st.bg_mode == "box" { "#CC000000" }
+    else if st.bg_mode == "solid" { "#FF000000" }
+    else if st.bg_mode == "line" { "#BF000000" }
+    else { "#CC000000" }
+}
+
+pub fn SubStyle.bg_label(mode: str) -> str {
+    if mode == "none" { "Sin fondo" }
+    else if mode == "semi" { "Caja 55%" }
+    else if mode == "box" { "Caja 80%" }
+    else if mode == "solid" { "Sólido" }
+    else if mode == "line" { "Por línea" }
+    else { "Caja 80%" }
+}
+
+pub fn SubStyle.color_label(hex: str) -> str {
+    if hex == "#FFFFFFFF" { "Blanco" }
+    else if hex == "#FFFFE033" { "Amarillo" }
+    else if hex == "#FF66E6FF" { "Celeste" }
+    else if hex == "#FF7EF2B8" { "Menta" }
+    else if hex == "#FFFFA64D" { "Naranja" }
+    else { "Blanco" }
+}
+
+pub fn SubStyle.pos_label(pos: i64) -> str {
+    if pos >= 98i64 { "Abajo" }
+    else if pos >= 86i64 { "Subido" }
+    else if pos >= 70i64 { "Alto" }
+    else { "Arriba" }
+}
+
+pub fn SubStyle.shadow_label(sh: i64) -> str {
+    if sh <= 0i64 { "No" }
+    else if sh == 1i64 { "Suave" }
+    else if sh == 2i64 { "Media" }
+    else { "Fuerte" }
+}
+
+pub fn SubStyle.slang_label(sl: str) -> str {
+    if sl.starts_with("en") { "Inglés" }
+    else if sl.starts_with("pt") { "Portugués" }
+    else if sl.starts_with("fr") { "Francés" }
+    else if sl.starts_with("ja") { "Japonés" }
+    else { "Español" }
+}
+
+pub fn sub_fonts() -> Vec<str> {
+    ["Segoe UI", "Arial", "Consolas", "Georgia", "Verdana", "Impact", "Comic Sans MS"]
+}
+pub fn sub_sizes() -> Vec<i64> {
+    [28i64, 36i64, 42i64, 52i64, 62i64, 74i64, 88i64]
+}
+pub fn sub_colors() -> Vec<str> {
+    ["#FFFFFFFF", "#FFFFE033", "#FF66E6FF", "#FF7EF2B8", "#FFFFA64D"]
+}
+pub fn sub_bg_modes() -> Vec<str> {
+    ["none", "semi", "box", "solid", "line"]
+}
+pub fn sub_borders() -> Vec<i64> {
+    [0i64, 1i64, 2i64, 3i64, 5i64]
+}
+pub fn sub_shadows() -> Vec<i64> {
+    [0i64, 1i64, 2i64, 4i64]
+}
+pub fn sub_positions() -> Vec<i64> {
+    [100i64, 90i64, 80i64, 12i64]
+}
+pub fn sub_margins() -> Vec<i64> {
+    [10i64, 20i64, 30i64, 46i64, 64i64]
+}
+pub fn sub_slangs() -> Vec<str> {
+    ["es,es-419,en", "en,es", "pt,es,en", "fr,en,es", "ja,en,es"]
+}
+
+pub fn cycle_str(opts: Vec<str>, cur: str) -> str {
+    let n = opts.len()
+    if n == 0u64 { return cur.clone() }
+    for i in 0u64..n {
+        if opts[i] == cur {
+            return opts[(i + 1u64) % n].clone()
+        }
+    }
+    opts[0u64].clone()
+}
+
+pub fn cycle_i64(opts: Vec<i64>, cur: i64) -> i64 {
+    let n = opts.len()
+    if n == 0u64 { return cur }
+    for i in 0u64..n {
+        if opts[i] == cur {
+            return opts[(i + 1u64) % n]
+        }
+    }
+    opts[0u64]
+}
+
 /// Estado persistido en %LOCALAPPDATA%\tubo\history.json.
 @derive(std.Json)
 pub struct History {
@@ -179,6 +367,8 @@ pub struct History {
     pub volume: i64 = 100
     pub audio_boost: bool = true
     pub speed_pct: i64 = 100
+    pub dl_dir: str = ""
+    pub sub_style: SubStyle = SubStyle {}
     pub queries: Vec<str> = []
     pub recent: Vec<RecentVideo> = []
     pub favorites: Vec<RecentVideo> = []
@@ -188,7 +378,7 @@ pub const HISTORY_MAX: u64 = 50u64
 pub const FAVORITES_MAX: u64 = 200u64
 
 pub fn History.new() -> History {
-    History { quality: "1080p", volume: 100i64, audio_boost: true, speed_pct: 100i64, queries: [], recent: [], favorites: [] }
+    History { quality: "1080p", volume: 100i64, audio_boost: true, speed_pct: 100i64, dl_dir: "", sub_style: SubStyle.default(), queries: [], recent: [], favorites: [] }
 }
 
 priv fn clone_recent(r: RecentVideo) -> RecentVideo {
@@ -222,6 +412,20 @@ pub fn History.add_query(mut h: History, q: str) {
         }
     }
     h.queries = move next
+}
+
+pub fn History.remove_query(mut h: History, q: str) {
+    let next: Vec<str> = []
+    for item in h.queries {
+        if item != q {
+            next.push(item.clone())
+        }
+    }
+    h.queries = move next
+}
+
+pub fn History.clear_queries(mut h: History) {
+    h.queries = []
 }
 
 pub fn History.add_video(mut h: History, v: Video) {
@@ -308,6 +512,15 @@ pub fn History.update_progress(mut h: History, id: str, pos_secs: i64, dur_secs:
     h.recent = move next
 }
 
+pub fn History.progress_for(h: History, id: str) -> (i64, i64) {
+    for item in h.recent {
+        if item.id == id {
+            return (item.resume_secs, item.duration_secs)
+        }
+    }
+    (0i64, 0i64)
+}
+
 pub fn History.resume_for(h: History, id: str) -> i64 {
     for item in h.recent {
         if item.id == id {
@@ -329,6 +542,20 @@ pub fn History.remove_recent(mut h: History, id: str) {
 
 pub fn History.clear_recent(mut h: History) {
     h.recent = []
+}
+
+pub fn History.remove_favorite(mut h: History, id: str) {
+    let next: Vec<RecentVideo> = []
+    for item in h.favorites {
+        if item.id != id {
+            next.push(clone_recent(item))
+        }
+    }
+    h.favorites = move next
+}
+
+pub fn History.clear_favorites(mut h: History) {
+    h.favorites = []
 }
 
 pub fn History.is_favorite(h: History, id: str) -> bool {
@@ -671,7 +898,10 @@ pub fn History.decode(text: str) -> History {
     if text.trim().len() == 0 {
         return History.new()
     }
-    try { std.json.decode<History>(text)? } catch { std.json.Bad { .. } => decode_history_legacy(text) }
+    let h = try { std.json.decode<History>(text)? } catch { std.json.Bad { .. } => return decode_history_legacy(text) }
+    h.volume = if h.volume < 0i64 { 0i64 } else if h.volume > 150i64 { 150i64 } else { h.volume }
+    h.speed_pct = if h.speed_pct < 25i64 || h.speed_pct > 200i64 { 100i64 } else { h.speed_pct }
+    h
 }
 
 /// Plantilla de --print para el fallback con yt-dlp. El titulo va ultimo
@@ -706,7 +936,26 @@ pub fn make_video(id: str, title: str, channel: str, duration: str, views: str) 
 }
 
 pub fn video_from_recent(r: RecentVideo) -> Video {
-    make_video(r.id, r.title, r.channel, r.duration, r.views)
+    let live = is_marked_live(r.duration)
+    let dur = if live {
+        ""
+    } else if r.duration.trim().len() > 0u64 {
+        std.text.trim(r.duration).clone()
+    } else if r.duration_secs > 0i64 {
+        format_time(r.duration_secs)
+    } else {
+        ""
+    }
+    let meta = format_meta_ex(r.channel, dur, r.views, live)
+    Video {
+        id: r.id.clone()
+        title: r.title.clone()
+        channel: r.channel.clone()
+        duration: dur
+        views: r.views.clone()
+        meta: meta
+        live: live
+    }
 }
 
 priv fn is_id_byte(b: u8) -> bool {
@@ -1276,15 +1525,24 @@ priv fn parse_lockup_view_model(lv: view std.json.Value) -> Option<Video> {
     }
     let raw_dur = parse_lockup_duration(lv)
     let is_live_badge = raw_dur == "EN VIVO" || raw_dur == "LIVE" || raw_dur == "DIRECTO"
-    let duration = if is_live_badge {
-        "NA"
+    let dur = if is_live_badge {
+        ""
     } else if raw_dur.contains(":") {
         raw_dur
     } else {
         ""
     }
     let final_views = if is_live_badge { "" } else { views }
-    .Some(make_video(id, title, channel, duration, final_views))
+    let meta = format_meta_ex(channel, dur, final_views, is_live_badge)
+    .Some(Video {
+        id: id.clone()
+        title: title
+        channel: channel
+        duration: dur
+        views: final_views
+        meta: meta
+        live: is_live_badge
+    })
 }
 
 priv fn parse_compact_video_renderer(vr: view std.json.Value) -> Option<Video> {
@@ -1645,12 +1903,13 @@ pub fn format_views(raw: str) -> str {
 }
 
 /// Linea secundaria de cada resultado: canal · duracion · vistas.
-pub fn format_meta(channel: str, duration: str, views: str) -> str {
+/// Solo muestra "EN VIVO" cuando `live` es true.
+pub fn format_meta_ex(channel: str, duration: str, views: str, live: bool) -> str {
     let out = ""
     if channel.len() > 0 {
         out.push(channel.clone())
     }
-    if is_live(duration) {
+    if live {
         if out.len() > 0 {
             out.push(" · ")
         }
@@ -1670,6 +1929,11 @@ pub fn format_meta(channel: str, duration: str, views: str) -> str {
         out.push(" vistas")
     }
     out
+}
+
+/// Linea secundaria de cada resultado: canal · duracion · vistas.
+pub fn format_meta(channel: str, duration: str, views: str) -> str {
+    format_meta_ex(channel, duration, views, is_live(duration))
 }
 
 /// Escapa una cadena para incluirla dentro de comillas JSON (UTF-8 seguro).
@@ -1702,4 +1966,623 @@ pub fn json_escape(s: str) -> str {
         i += len
     }
     out
+}
+
+// ---- Descargas (yt-dlp + ffmpeg) -------------------------------------------
+
+@derive(Copy, Eq, std.Show)
+pub enum DlMode {
+    VideoAudio
+    VideoOnly
+    AudioOnly
+    SubsOnly
+}
+
+pub fn DlMode.label(m: DlMode) -> str {
+    match m {
+        .VideoAudio => "Video + Audio"
+        .VideoOnly => "Solo Video"
+        .AudioOnly => "Solo Audio"
+        .SubsOnly => "Solo Subtítulos"
+    }
+}
+
+pub fn DlMode.all() -> Vec<DlMode> {
+    [.VideoAudio, .VideoOnly, .AudioOnly, .SubsOnly]
+}
+
+@derive(Copy, Eq, std.Show)
+pub enum DlVideoQuality {
+    Best
+    Q2160
+    Q1440
+    Q1080
+    Q720
+    Q480
+    Q360
+    Q240
+    Q144
+}
+
+pub fn DlVideoQuality.label(q: DlVideoQuality) -> str {
+    match q {
+        .Best => "Mejor"
+        .Q2160 => "4K"
+        .Q1440 => "1440p"
+        .Q1080 => "1080p"
+        .Q720 => "720p"
+        .Q480 => "480p"
+        .Q360 => "360p"
+        .Q240 => "240p"
+        .Q144 => "144p"
+    }
+}
+
+pub fn DlVideoQuality.height(q: DlVideoQuality) -> i64 {
+    match q {
+        .Best => 0i64
+        .Q2160 => 2160i64
+        .Q1440 => 1440i64
+        .Q1080 => 1080i64
+        .Q720 => 720i64
+        .Q480 => 480i64
+        .Q360 => 360i64
+        .Q240 => 240i64
+        .Q144 => 144i64
+    }
+}
+
+pub fn DlVideoQuality.all() -> Vec<DlVideoQuality> {
+    [.Best, .Q2160, .Q1440, .Q1080, .Q720, .Q480, .Q360, .Q240, .Q144]
+}
+
+@derive(Copy, Eq, std.Show)
+pub enum DlVideoContainer {
+    Mp4
+    Mkv
+    Webm
+}
+
+pub fn DlVideoContainer.label(c: DlVideoContainer) -> str {
+    match c {
+        .Mp4 => "MP4"
+        .Mkv => "MKV"
+        .Webm => "WEBM"
+    }
+}
+
+pub fn DlVideoContainer.ext(c: DlVideoContainer) -> str {
+    match c {
+        .Mp4 => "mp4"
+        .Mkv => "mkv"
+        .Webm => "webm"
+    }
+}
+
+pub fn DlVideoContainer.all() -> Vec<DlVideoContainer> {
+    [.Mp4, .Mkv, .Webm]
+}
+
+@derive(Copy, Eq, std.Show)
+pub enum DlAudioFormat {
+    Mp3
+    M4a
+    Opus
+    Flac
+    Wav
+    Original
+}
+
+pub fn DlAudioFormat.label(f: DlAudioFormat) -> str {
+    match f {
+        .Mp3 => "MP3"
+        .M4a => "M4A"
+        .Opus => "OPUS"
+        .Flac => "FLAC"
+        .Wav => "WAV"
+        .Original => "Orig"
+    }
+}
+
+pub fn DlAudioFormat.ext(f: DlAudioFormat) -> str {
+    match f {
+        .Mp3 => "mp3"
+        .M4a => "m4a"
+        .Opus => "opus"
+        .Flac => "flac"
+        .Wav => "wav"
+        .Original => ""
+    }
+}
+
+pub fn DlAudioFormat.all() -> Vec<DlAudioFormat> {
+    [.Mp3, .M4a, .Opus, .Flac, .Wav, .Original]
+}
+
+@derive(Copy, Eq, std.Show)
+pub enum DlAudioQuality {
+    Best
+    Q192
+    Q128
+    Q96
+}
+
+pub fn DlAudioQuality.label(q: DlAudioQuality) -> str {
+    match q {
+        .Best => "Mejor"
+        .Q192 => "192k"
+        .Q128 => "128k"
+        .Q96 => "96k"
+    }
+}
+
+pub fn DlAudioQuality.ytdlp_val(q: DlAudioQuality) -> str {
+    match q {
+        .Best => "0"
+        .Q192 => "192K"
+        .Q128 => "128K"
+        .Q96 => "96K"
+    }
+}
+
+pub fn DlAudioQuality.all() -> Vec<DlAudioQuality> {
+    [.Best, .Q192, .Q128, .Q96]
+}
+
+@derive(Copy, Eq, std.Show)
+pub enum DlSubMode {
+    None
+    Manual
+    Auto
+    Both
+}
+
+pub fn DlSubMode.label(m: DlSubMode) -> str {
+    match m {
+        .None => "No"
+        .Manual => "Manual"
+        .Auto => "Auto"
+        .Both => "Ambos"
+    }
+}
+
+pub fn DlSubMode.all() -> Vec<DlSubMode> {
+    [.None, .Manual, .Auto, .Both]
+}
+
+@derive(Copy, Eq, std.Show)
+pub enum DlSubFormat {
+    Srt
+    Vtt
+    Ass
+    Original
+}
+
+pub fn DlSubFormat.label(f: DlSubFormat) -> str {
+    match f {
+        .Srt => "SRT"
+        .Vtt => "VTT"
+        .Ass => "ASS"
+        .Original => "Orig"
+    }
+}
+
+pub fn DlSubFormat.ext(f: DlSubFormat) -> str {
+    match f {
+        .Srt => "srt"
+        .Vtt => "vtt"
+        .Ass => "ass"
+        .Original => ""
+    }
+}
+
+pub fn DlSubFormat.all() -> Vec<DlSubFormat> {
+    [.Srt, .Vtt, .Ass, .Original]
+}
+
+pub struct DlTrack {
+    pub code: str
+    pub label: str
+}
+
+pub struct DlInfo {
+    pub video_id: str = ""
+    pub title: str = ""
+    pub duration_secs: i64 = 0
+    pub heights: Vec<i64> = []
+    pub audio_langs: Vec<DlTrack> = []
+    pub sub_langs: Vec<DlTrack> = []
+    pub auto_sub_langs: Vec<DlTrack> = []
+}
+
+pub struct DlOptions {
+    pub mode: DlMode = .VideoAudio
+    pub video_q: DlVideoQuality = .Q1080
+    pub video_fmt: DlVideoContainer = .Mp4
+    pub prefer_h264: bool = false
+    pub audio_fmt: DlAudioFormat = .Mp3
+    pub audio_q: DlAudioQuality = .Best
+    pub audio_lang: str = ""
+    pub sub_mode: DlSubMode = .None
+    pub sub_lang: str = "es"
+    pub sub_fmt: DlSubFormat = .Srt
+    pub embed_subs: bool = true
+    pub embed_thumb: bool = true
+    pub embed_meta: bool = true
+    pub embed_chapters: bool = true
+    pub sponsorblock: bool = false
+    pub clip_enabled: bool = false
+    pub clip_start: str = ""
+    pub clip_end: str = ""
+    pub save_dir: str = ""
+    pub filename_tmpl: str = "%(title)s.%(ext)s"
+}
+
+pub fn lang_label(code: str) -> str {
+    let c = std.text.trim(code)
+    if c == "" { return "Auto / Orig" }
+    if c == "all" { return "Todos" }
+    if c == "es" || c == "es-ES" { return "Español" }
+    if c == "es-419" || c == "es-MX" || c == "es-AR" || c == "es-US" { return "Español ($c)" }
+    if c == "en" || c == "en-US" { return "Inglés" }
+    if c == "en-GB" { return "Inglés (UK)" }
+    if c == "pt" || c == "pt-BR" || c == "pt-PT" { return "Portugués" }
+    if c == "fr" || c == "fr-FR" { return "Francés" }
+    if c == "de" || c == "de-DE" { return "Alemán" }
+    if c == "it" || c == "it-IT" { return "Italiano" }
+    if c == "ja" { return "Japonés" }
+    if c == "ko" { return "Coreano" }
+    if c == "zh" || c == "zh-Hans" || c == "zh-CN" { return "Chino" }
+    if c == "zh-Hant" || c == "zh-TW" { return "Chino (Trad)" }
+    if c == "ru" { return "Ruso" }
+    if c == "ar" { return "Árabe" }
+    if c == "hi" { return "Hindi" }
+    if c == "pl" { return "Polaco" }
+    if c == "nl" { return "Neerlandés" }
+    if c == "tr" { return "Turco" }
+    if c == "id" { return "Indonesio" }
+    if c == "vi" { return "Vietnamita" }
+    if c == "uk" { return "Ucraniano" }
+    if c == "orig" { return "Original" }
+    c.clone()
+}
+
+priv fn push_unique_i64(mut out: Vec<i64>, v: i64) {
+    for x in out {
+        if x == v { return }
+    }
+    out.push(v)
+}
+
+priv fn push_unique_track(mut out: Vec<DlTrack>, code: str, label: str) {
+    let c = std.text.trim(code)
+    if c.len() == 0u64 { return }
+    for t in out {
+        if t.code == c { return }
+    }
+    out.push(DlTrack { code: c.clone(), label: label.clone() })
+}
+
+priv fn sort_i64_desc(mut xs: Vec<i64>) {
+    let n = xs.len()
+    for i in 0u64..n {
+        let best = i
+        for j in (i + 1u64)..n {
+            if xs[j] > xs[best] { best = j }
+        }
+        if best != i {
+            let tmp = xs[i]
+            xs[i] = xs[best]
+            xs[best] = tmp
+        }
+    }
+}
+
+priv fn is_priority_lang(code: str) -> bool {
+    code == "es" || code == "es-419" || code == "es-ES" || code == "es-MX" || code == "es-AR"
+        || code == "en" || code == "en-US" || code == "en-GB"
+        || code == "pt" || code == "pt-BR" || code == "fr" || code == "de" || code == "it" || code == "ja"
+}
+
+priv fn jval_to_i64(v: view std.json.Value) -> i64 {
+    match v {
+        std.json.Value.Number { value } => {
+            let txt = std.text.trim(value.text)
+            let dot = try { txt.find(".")? } catch { std.NotFound { .. } => txt.len() }
+            let whole = txt[0u64..dot]
+            try { std.num.parse_i64(whole)? } catch { std.Malformed { .. } => 0i64, std.Overflow { .. } => 0i64 }
+        }
+        std.json.Value.Str { value } => try { std.num.parse_i64(std.text.trim(value))? } catch { std.Malformed { .. } => 0i64, std.Overflow { .. } => 0i64 }
+        _ => 0i64
+    }
+}
+
+priv fn parse_sub_keys(obj: view std.json.Value, cap: u64) -> Vec<DlTrack> {
+    let prio: Vec<DlTrack> = []
+    let rest: Vec<DlTrack> = []
+    match obj {
+        std.json.Value.Object { keys, values: _ } => {
+            for i in 0u64..keys.len() {
+                let k = std.text.trim(keys.slice(i, i + 1u64)[0])
+                if k.len() == 0u64 || k == "live_chat" { continue }
+                let lbl = lang_label(k)
+                if is_priority_lang(k) {
+                    push_unique_track(mut prio, k, lbl)
+                } else if rest.len() < cap {
+                    push_unique_track(mut rest, k, lbl)
+                }
+            }
+        }
+        _ => ()
+    }
+    let out: Vec<DlTrack> = []
+    for t in prio {
+        if out.len() < cap { out.push(DlTrack { code: t.code.clone(), label: t.label.clone() }) }
+    }
+    for t in rest {
+        if out.len() < cap { out.push(DlTrack { code: t.code.clone(), label: t.label.clone() }) }
+    }
+    out
+}
+
+/// Parsea el JSON devuelto por `yt-dlp -J --no-playlist --skip-download`.
+pub fn parse_ytdlp_probe(body: str) -> DlInfo {
+    let root = try { std.json.Value.parse(body)? } catch { std.json.Bad { .. } => return DlInfo {} }
+    let info = DlInfo {}
+    info.video_id = jget_obj_str(root, "id")
+    info.title = jget_obj_str(root, "title")
+    match root.get_view("duration") {
+        .Some(d) => { info.duration_secs = jval_to_i64(d) }
+        .None => ()
+    }
+    let heights: Vec<i64> = []
+    let alangs: Vec<DlTrack> = []
+    match root.get_view("formats") {
+        .Some(fmts) => match fmts {
+            std.json.Value.List { items } => {
+                for i in 0u64..items.len() {
+                    let f = items.slice(i, i + 1u64)[0]
+                    let vcodec = jget_obj_str(f, "vcodec")
+                    let acodec = jget_obj_str(f, "acodec")
+                    if vcodec.len() > 0u64 && vcodec != "none" {
+                        match f.get_view("height") {
+                            .Some(h) => {
+                                let hv = jval_to_i64(h)
+                                if hv >= 144i64 {
+                                    push_unique_i64(mut heights, hv)
+                                }
+                            }
+                            .None => ()
+                        }
+                    }
+                    if acodec.len() > 0u64 && acodec != "none" {
+                        let lang = std.text.trim(jget_obj_str(f, "language"))
+                        if lang.len() > 0u64 && lang != "und" {
+                            let lbl = lang_label(lang)
+                            let note = std.text.trim(jget_obj_str(f, "format_note"))
+                            let full = if note.contains("original") || note.contains("Original") {
+                                "${lbl} (Orig)"
+                            } else {
+                                lbl
+                            }
+                            push_unique_track(mut alangs, lang, full)
+                        }
+                    }
+                }
+            }
+            _ => ()
+        }
+        .None => ()
+    }
+    sort_i64_desc(mut heights)
+    info.heights = move heights
+    info.audio_langs = move alangs
+    match root.get_view("subtitles") {
+        .Some(so) => { info.sub_langs = parse_sub_keys(so, 24u64) }
+        .None => ()
+    }
+    match root.get_view("automatic_captions") {
+        .Some(ao) => { info.auto_sub_langs = parse_sub_keys(ao, 24u64) }
+        .None => ()
+    }
+    info
+}
+
+pub fn DlInfo.has_height(info: DlInfo, h: i64) -> bool {
+    if h <= 0i64 || info.heights.len() == 0u64 { return true }
+    for x in info.heights {
+        if x == h { return true }
+    }
+    false
+}
+
+priv fn build_audio_selector(lang: str) -> str {
+    let l = std.text.trim(lang)
+    if l.len() == 0u64 {
+        return "bestaudio"
+    }
+    "bestaudio[language=$l]/bestaudio[language^=$l]/bestaudio"
+}
+
+priv fn build_video_selector(q: DlVideoQuality, prefer_h264: bool) -> str {
+    let h = DlVideoQuality.height(q)
+    let vc = if prefer_h264 { "[vcodec^=avc1]" } else { "" }
+    if h > 0i64 {
+        if prefer_h264 {
+            "bestvideo${vc}[height<=?$h]/bestvideo[height<=?$h]"
+        } else {
+            "bestvideo[height<=?$h]"
+        }
+    } else if prefer_h264 {
+        "bestvideo${vc}/bestvideo"
+    } else {
+        "bestvideo"
+    }
+}
+
+priv fn sub_lang_arg(lang: str) -> str {
+    let l = std.text.trim(lang)
+    if l.len() == 0u64 { return "es.*,es" }
+    if l == "all" { return "all" }
+    if l.contains("*") || l.contains(",") || l.contains("-") {
+        return l.clone()
+    }
+    "${l}.*,${l}"
+}
+
+/// Construye la lista completa de argumentos para `yt-dlp`.
+pub fn build_download_args(url: str, opts: DlOptions, ffmpeg_path: str) -> Vec<str> {
+    let args: Vec<str> = [
+        "--no-playlist",
+        "--newline",
+        "--no-warnings",
+        "--no-update",
+        "--progress-template",
+        "download:TBPROG|%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s",
+    ]
+    if ffmpeg_path.len() > 0u64 {
+        args.push("--ffmpeg-location")
+        args.push(ffmpeg_path.clone())
+    }
+    let dir = std.text.trim(opts.save_dir)
+    if dir.len() > 0u64 {
+        args.push("-P")
+        args.push(dir.clone())
+    }
+    let tmpl = std.text.trim(opts.filename_tmpl)
+    args.push("-o")
+    args.push(if tmpl.len() > 0u64 { tmpl.clone() } else { "%(title)s.%(ext)s" })
+
+    match opts.mode {
+        .VideoAudio => {
+            let vsel = build_video_selector(opts.video_q, opts.prefer_h264)
+            let asel = build_audio_selector(opts.audio_lang)
+            let h = DlVideoQuality.height(opts.video_q)
+            let fallback = if h > 0i64 { "best[height<=?$h]/best" } else { "best" }
+            args.push("-f")
+            args.push("${vsel}+${asel}/${fallback}")
+            args.push("--merge-output-format")
+            args.push(DlVideoContainer.ext(opts.video_fmt))
+        }
+        .VideoOnly => {
+            let vsel = build_video_selector(opts.video_q, opts.prefer_h264)
+            args.push("-f")
+            args.push(vsel)
+            args.push("--remux-video")
+            args.push(DlVideoContainer.ext(opts.video_fmt))
+        }
+        .AudioOnly => {
+            let asel = build_audio_selector(opts.audio_lang)
+            args.push("-f")
+            args.push("${asel}/best")
+            if !(opts.audio_fmt is .Original) {
+                args.push("-x")
+                args.push("--audio-format")
+                args.push(DlAudioFormat.ext(opts.audio_fmt))
+                args.push("--audio-quality")
+                args.push(DlAudioQuality.ytdlp_val(opts.audio_q))
+            }
+        }
+        .SubsOnly => {
+            args.push("--skip-download")
+        }
+    }
+
+    let want_subs = !(opts.sub_mode is .None) || (opts.mode is .SubsOnly)
+    if want_subs {
+        match opts.sub_mode {
+            .Manual => args.push("--write-subs")
+            .Auto => args.push("--write-auto-subs")
+            .Both => {
+                args.push("--write-subs")
+                args.push("--write-auto-subs")
+            }
+            .None => {
+                // En modo Solo Subtítulos, bajar manuales y auto si no eligió.
+                args.push("--write-subs")
+                args.push("--write-auto-subs")
+            }
+        }
+        args.push("--sub-langs")
+        args.push(sub_lang_arg(opts.sub_lang))
+        if !(opts.sub_fmt is .Original) {
+            args.push("--convert-subs")
+            args.push(DlSubFormat.ext(opts.sub_fmt))
+        }
+        if opts.embed_subs && (opts.mode is .VideoAudio) && !(opts.video_fmt is .Webm) {
+            args.push("--embed-subs")
+        }
+    }
+
+    if !(opts.mode is .SubsOnly) {
+        if opts.embed_thumb && !(opts.mode is .VideoOnly) && !(opts.audio_fmt is .Wav) {
+            args.push("--embed-thumbnail")
+        }
+        if opts.embed_meta {
+            args.push("--embed-metadata")
+        }
+        if opts.embed_chapters {
+            args.push("--embed-chapters")
+        }
+        if opts.sponsorblock {
+            args.push("--sponsorblock-remove")
+            args.push("sponsor")
+        }
+        if opts.clip_enabled {
+            let cs = std.text.trim(opts.clip_start)
+            let ce = std.text.trim(opts.clip_end)
+            if cs.len() > 0u64 || ce.len() > 0u64 {
+                let s0 = if cs.len() > 0u64 { cs.clone() } else { "0" }
+                let e0 = if ce.len() > 0u64 { ce.clone() } else { "inf" }
+                args.push("--download-sections")
+                args.push("*${s0}-${e0}")
+                args.push("--force-keyframes-at-cuts")
+            }
+        }
+    }
+
+    args.push(url.clone())
+    args
+}
+
+/// Parsea una linea de progreso `TBPROG| 42.3%| 5.2MiB/s|00:12` -> (0..1000, texto).
+pub fn parse_dl_progress(line: str) -> Option<(i32, str)> {
+    let t = std.text.trim(line)
+    if t.starts_with("TBPROG|") {
+        let rest = t[7u64..t.len()].clone()
+        let parts: Vec<str> = []
+        for p in rest.split("|") {
+            parts.push(std.text.trim(p).clone())
+        }
+        if parts.len() >= 1u64 {
+            let pstr = parts[0u64].clone()
+            let clean = if pstr.ends_with("%") { pstr[0u64..(pstr.len() - 1u64)].clone() } else { pstr.clone() }
+            let pf = try { std.num.parse_f64(std.text.trim(clean))? } catch { std.Malformed { .. } => -1.0 }
+            let pm = if pf >= 0.0 {
+                let v = (pf * 10.0).to_i32()
+                if v > 1000 { 1000 } else { v }
+            } else {
+                0
+            }
+            let msg = if pstr.len() > 0u64 { pstr } else { "Descargando…" }
+            if parts.len() >= 2u64 && parts[1u64].len() > 0u64 && parts[1u64] != "Unknown B/s" {
+                msg.push(" · ")
+                msg.push(parts[1u64].clone())
+            }
+            if parts.len() >= 3u64 && parts[2u64].len() > 0u64 && parts[2u64] != "Unknown" {
+                msg.push(" · ETA ")
+                msg.push(parts[2u64].clone())
+            }
+            return .Some((pm, msg))
+        }
+    }
+    if t.starts_with("[Merger]") { return .Some((950, "Uniendo video y audio…")) }
+    if t.starts_with("[ExtractAudio]") { return .Some((960, "Convirtiendo audio…")) }
+    if t.starts_with("[EmbedSubtitle]") { return .Some((975, "Incrustando subtítulos…")) }
+    if t.starts_with("[EmbedThumbnail]") { return .Some((985, "Incrustando portada…")) }
+    if t.starts_with("[Metadata]") { return .Some((990, "Guardando metadatos…")) }
+    if t.starts_with("[SponsorBlock]") { return .Some((995, "Quitando sponsors…")) }
+    if t.starts_with("[SubtitlesConvertor]") { return .Some((940, "Convirtiendo subtítulos…")) }
+    if t.starts_with("[VideoRemuxer]") { return .Some((955, "Ajustando contenedor…")) }
+    .None
 }

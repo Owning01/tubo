@@ -15,6 +15,9 @@
 #endif
 #include <windows.h>
 #include <winhttp.h>
+#include <shlobj.h>
+#include <shellapi.h>
+#include <tlhelp32.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -41,13 +44,6 @@ static void tb_widen(const uint8_t *s, uint64_t len, wchar_t *dst, int cap) {
         if (n < 0) n = 0;
     }
     dst[n] = 0;
-}
-
-static void tb_utf8(const wchar_t *w, char *out, int cap) {
-    if (cap <= 0) return;
-    int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, out, cap, NULL, NULL);
-    if (n <= 0) out[0] = 0;
-    else out[cap - 1] = 0;
 }
 
 static HINTERNET g_tb_session = NULL;
@@ -108,6 +104,63 @@ void tb_win_proc_kill(uint32_t pid) {
     CloseHandle(h);
 }
 
+typedef struct {
+    wchar_t pipe[128];
+    uint32_t pid;
+} TbStopArgs;
+
+static DWORD WINAPI tb_stop_thread(LPVOID param) {
+    TbStopArgs *args = (TbStopArgs *)param;
+    if (!args) return 0;
+    if (args->pipe[0] != 0) {
+        wchar_t wpath[160];
+        _snwprintf(wpath, 159u, L"\\\\.\\pipe\\%ls", args->pipe);
+        wpath[159] = 0;
+        HANDLE hp = CreateFileW(wpath, GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+        if (hp == INVALID_HANDLE_VALUE && GetLastError() == ERROR_PIPE_BUSY) {
+            WaitNamedPipeW(wpath, 80u);
+            hp = CreateFileW(wpath, GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+        }
+        if (hp != INVALID_HANDLE_VALUE) {
+            static const char QUIT_CMD[] = "{\"command\":[\"quit\"]}\n";
+            DWORD wr = 0;
+            WriteFile(hp, QUIT_CMD, (DWORD)(sizeof(QUIT_CMD) - 1u), &wr, NULL);
+            CloseHandle(hp);
+        }
+    }
+    HANDLE h = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, (DWORD)args->pid);
+    if (h) {
+        if (WaitForSingleObject(h, 250u) == WAIT_TIMEOUT) {
+            TerminateProcess(h, 0u);
+            WaitForSingleObject(h, 300u);
+        }
+        CloseHandle(h);
+    }
+    free(args);
+    return 0;
+}
+
+void tb_win_proc_stop_async(const uint8_t *pipe, uint64_t plen, uint32_t pid) {
+    if (pid == 0u) return;
+    TbStopArgs *args = (TbStopArgs *)malloc(sizeof(TbStopArgs));
+    if (!args) {
+        tb_win_proc_kill(pid);
+        return;
+    }
+    args->pipe[0] = 0;
+    args->pid = pid;
+    if (pipe && plen > 0u) {
+        tb_widen(pipe, plen, args->pipe, 128);
+    }
+    HANDLE t = CreateThread(NULL, 0, tb_stop_thread, args, 0, NULL);
+    if (t) {
+        CloseHandle(t);
+    } else {
+        free(args);
+        tb_win_proc_kill(pid);
+    }
+}
+
 /* ---------- Clipboard ---------- */
 
 int32_t tb_win_clipboard_set(const uint8_t *text, uint64_t len) {
@@ -131,51 +184,144 @@ int32_t tb_win_clipboard_set(const uint8_t *text, uint64_t len) {
 /* ---------- mpv JSON IPC + background state poller ---------- */
 
 static SRWLOCK g_ipc_lock = SRWLOCK_INIT;
+static SRWLOCK g_ipc_io_lock = SRWLOCK_INIT;
 static HANDLE g_ipc_wake = NULL;
 static volatile LONG g_ipc_started = 0;
+static volatile LONG64 g_ipc_gen = 0;
 static wchar_t g_ipc_pipe[128] = L"";
 static uint32_t g_ipc_pid = 0;
-// [connected, paused, time_ms, duration_ms, volume_pct, muted]
-static int64_t g_ipc_state[6] = { 0, 0, 0, 0, 100, 0 };
+// [connected, paused, time_ms, duration_ms, volume_pct, muted, eof]
+static int64_t g_ipc_state[7] = { 0, 0, 0, 0, 100, 0, 0 };
+
+#define TB_IPC_TX_CAP 64
+
+typedef struct {
+    wchar_t pipe[128];
+    char *payload;
+    size_t len;
+} TbIpcTxItem;
+
+static SRWLOCK g_ipc_tx_lock = SRWLOCK_INIT;
+static HANDLE g_ipc_tx_ev = NULL;
+static volatile LONG g_ipc_tx_started = 0;
+static TbIpcTxItem g_ipc_tx_q[TB_IPC_TX_CAP];
+static int g_ipc_tx_head = 0;
+static int g_ipc_tx_tail = 0;
+static int g_ipc_tx_count = 0;
 
 static void tb_ipc_pipe_path(const wchar_t *name, wchar_t *out, int cap) {
     _snwprintf(out, (size_t)cap - 1u, L"\\\\.\\pipe\\%ls", name);
     out[cap - 1] = 0;
 }
 
+static DWORD WINAPI tb_ipc_tx_thread(LPVOID param) {
+    (void)param;
+    for (;;) {
+        TbIpcTxItem item;
+        item.pipe[0] = 0;
+        item.payload = NULL;
+        item.len = 0u;
+
+        AcquireSRWLockExclusive(&g_ipc_tx_lock);
+        if (g_ipc_tx_count > 0) {
+            item = g_ipc_tx_q[g_ipc_tx_head];
+            g_ipc_tx_q[g_ipc_tx_head].payload = NULL;
+            g_ipc_tx_q[g_ipc_tx_head].len = 0u;
+            g_ipc_tx_head = (g_ipc_tx_head + 1) % TB_IPC_TX_CAP;
+            g_ipc_tx_count--;
+        }
+        ReleaseSRWLockExclusive(&g_ipc_tx_lock);
+
+        if (!item.payload) {
+            WaitForSingleObject(g_ipc_tx_ev, 250u);
+            continue;
+        }
+
+        wchar_t wpath[160];
+        tb_ipc_pipe_path(item.pipe, wpath, 160);
+        AcquireSRWLockExclusive(&g_ipc_io_lock);
+        HANDLE h = INVALID_HANDLE_VALUE;
+        for (int attempt = 0; attempt < 3; attempt++) {
+            h = CreateFileW(wpath, GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+            if (h != INVALID_HANDLE_VALUE) break;
+            if (GetLastError() == ERROR_PIPE_BUSY) {
+                WaitNamedPipeW(wpath, 150u);
+            } else {
+                break;
+            }
+        }
+        if (h != INVALID_HANDLE_VALUE) {
+            DWORD wr = 0;
+            WriteFile(h, item.payload, (DWORD)item.len, &wr, NULL);
+            CloseHandle(h);
+        }
+        ReleaseSRWLockExclusive(&g_ipc_io_lock);
+        free(item.payload);
+        InterlockedIncrement64(&g_ipc_gen);
+        if (g_ipc_wake) SetEvent(g_ipc_wake);
+    }
+    return 0;
+}
+
 int32_t tb_win_ipc_send(const uint8_t *pipe, uint64_t plen, const uint8_t *line, uint64_t llen) {
     if (!pipe || plen == 0u || !line || llen == 0u) return 0;
-    wchar_t wname[128], wpath[160];
-    tb_widen(pipe, plen, wname, 128);
-    tb_ipc_pipe_path(wname, wpath, 160);
-    HANDLE h = CreateFileW(wpath, GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
-    if (h == INVALID_HANDLE_VALUE && GetLastError() == ERROR_PIPE_BUSY) {
-        if (WaitNamedPipeW(wpath, 80u)) {
-            h = CreateFileW(wpath, GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
-        }
-    }
-    if (h == INVALID_HANDLE_VALUE) return 0;
     size_t total = (size_t)llen + 1u;
-    char stack_buf[512];
-    char *buf = total <= sizeof(stack_buf) ? stack_buf : (char *)malloc(total);
-    if (!buf) { CloseHandle(h); return 0; }
+    char *buf = (char *)malloc(total);
+    if (!buf) return 0;
     memcpy(buf, line, (size_t)llen);
     buf[llen] = '\n';
-    DWORD wr = 0;
-    BOOL ok = WriteFile(h, buf, (DWORD)total, &wr, NULL);
-    if (buf != stack_buf) free(buf);
-    CloseHandle(h);
+
+    if (!g_ipc_tx_ev) {
+        g_ipc_tx_ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+    }
+
+    AcquireSRWLockExclusive(&g_ipc_tx_lock);
+    if (g_ipc_tx_count >= TB_IPC_TX_CAP) {
+        if (g_ipc_tx_q[g_ipc_tx_head].payload) {
+            free(g_ipc_tx_q[g_ipc_tx_head].payload);
+            g_ipc_tx_q[g_ipc_tx_head].payload = NULL;
+        }
+        g_ipc_tx_head = (g_ipc_tx_head + 1) % TB_IPC_TX_CAP;
+        g_ipc_tx_count--;
+    }
+    TbIpcTxItem *slot = &g_ipc_tx_q[g_ipc_tx_tail];
+    tb_widen(pipe, plen, slot->pipe, 128);
+    slot->payload = buf;
+    slot->len = total;
+    g_ipc_tx_tail = (g_ipc_tx_tail + 1) % TB_IPC_TX_CAP;
+    g_ipc_tx_count++;
+    ReleaseSRWLockExclusive(&g_ipc_tx_lock);
+
+    if (InterlockedCompareExchange(&g_ipc_tx_started, 1, 0) == 0) {
+        HANDLE t = CreateThread(NULL, 0, tb_ipc_tx_thread, NULL, 0, NULL);
+        if (t) CloseHandle(t);
+    }
+    InterlockedIncrement64(&g_ipc_gen);
+    if (g_ipc_tx_ev) SetEvent(g_ipc_tx_ev);
+    return 1;
+}
+
+void tb_win_ipc_reset(int64_t start_ms) {
+    InterlockedIncrement64(&g_ipc_gen);
+    AcquireSRWLockExclusive(&g_ipc_lock);
+    g_ipc_state[1] = 0;
+    g_ipc_state[2] = start_ms > 0 ? start_ms : 0;
+    g_ipc_state[3] = 0;
+    g_ipc_state[6] = 0;
+    ReleaseSRWLockExclusive(&g_ipc_lock);
     if (g_ipc_wake) SetEvent(g_ipc_wake);
-    return (ok && wr == (DWORD)total) ? 1 : 0;
 }
 
 static int tb_parse_ipc_line(const char *line, int64_t *st) {
     const char *rp = strstr(line, "\"request_id\":");
     if (!rp) return 0;
     int rid = atoi(rp + 13);
-    if (rid < 1 || rid > 5) return 0;
+    if (rid < 1 || rid > 6) return 0;
     const char *dp = strstr(line, "\"data\":");
-    if (!dp) return 0;
+    if (!dp) {
+        if (rid == 6) st[6] = 0;
+        return 1;
+    }
     dp += 7;
     while (*dp == ' ' || *dp == '\t') dp++;
     if (rid == 1) { // pause
@@ -199,6 +345,9 @@ static int tb_parse_ipc_line(const char *line, int64_t *st) {
     } else if (rid == 5) { // mute
         if (strncmp(dp, "true", 4) == 0) st[5] = 1;
         else if (strncmp(dp, "false", 5) == 0) st[5] = 0;
+    } else if (rid == 6) { // eof-reached
+        if (strncmp(dp, "true", 4) == 0) st[6] = 1;
+        else if (strncmp(dp, "false", 5) == 0) st[6] = 0;
     }
     return 1;
 }
@@ -210,7 +359,8 @@ static DWORD WINAPI tb_ipc_thread(LPVOID param) {
         "{\"command\":[\"get_property\",\"time-pos\"],\"request_id\":2}\n"
         "{\"command\":[\"get_property\",\"duration\"],\"request_id\":3}\n"
         "{\"command\":[\"get_property\",\"volume\"],\"request_id\":4}\n"
-        "{\"command\":[\"get_property\",\"mute\"],\"request_id\":5}\n";
+        "{\"command\":[\"get_property\",\"mute\"],\"request_id\":5}\n"
+        "{\"command\":[\"get_property\",\"eof-reached\"],\"request_id\":6}\n";
     DWORD probes_len = (DWORD)strlen(PROBES);
 
     for (;;) {
@@ -231,20 +381,24 @@ static DWORD WINAPI tb_ipc_thread(LPVOID param) {
                 g_ipc_pid = 0;
                 g_ipc_pipe[0] = 0;
                 g_ipc_state[0] = 0;
+                g_ipc_state[6] = 0;
             }
             ReleaseSRWLockExclusive(&g_ipc_lock);
             continue;
         }
 
+        uint64_t snap_gen = (uint64_t)InterlockedCompareExchange64(&g_ipc_gen, 0, 0);
         wchar_t wpath[160];
         tb_ipc_pipe_path(wname, wpath, 160);
+        AcquireSRWLockExclusive(&g_ipc_io_lock);
         HANDLE h = CreateFileW(wpath, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
         if (h == INVALID_HANDLE_VALUE) {
+            ReleaseSRWLockExclusive(&g_ipc_io_lock);
             WaitForSingleObject(g_ipc_wake, 250u);
             continue;
         }
 
-        int64_t next[6];
+        int64_t next[7];
         AcquireSRWLockShared(&g_ipc_lock);
         memcpy(next, g_ipc_state, sizeof(next));
         ReleaseSRWLockShared(&g_ipc_lock);
@@ -256,7 +410,7 @@ static DWORD WINAPI tb_ipc_thread(LPVOID param) {
             size_t len = 0;
             int got_count = 0;
             ULONGLONG deadline = GetTickCount64() + 150ull;
-            while (GetTickCount64() < deadline && got_count < 5) {
+            while (GetTickCount64() < deadline && got_count < 6) {
                 DWORD avail = 0;
                 if (!PeekNamedPipe(h, NULL, 0, NULL, &avail, NULL)) break;
                 if (avail == 0) {
@@ -270,12 +424,17 @@ static DWORD WINAPI tb_ipc_thread(LPVOID param) {
                 if (!ReadFile(h, buf + len, want, &rd, NULL) || rd == 0) break;
                 len += (size_t)rd;
                 buf[len] = 0;
-                // Count parsed request_id lines so far
+                // Count only complete newline-terminated lines carrying request_id.
                 int c = 0;
                 char *scan = buf;
-                while ((scan = strstr(scan, "\"request_id\":")) != NULL) {
-                    c++;
-                    scan += 13;
+                while (scan && *scan) {
+                    char *nl = strchr(scan, '\n');
+                    if (!nl) break;
+                    char saved = *nl;
+                    *nl = 0;
+                    if (strstr(scan, "\"request_id\":") != NULL) c++;
+                    *nl = saved;
+                    scan = nl + 1;
                 }
                 got_count = c;
             }
@@ -288,13 +447,17 @@ static DWORD WINAPI tb_ipc_thread(LPVOID param) {
                     line = nl ? (nl + 1) : NULL;
                 }
             }
+            CloseHandle(h);
+            ReleaseSRWLockExclusive(&g_ipc_io_lock);
             AcquireSRWLockExclusive(&g_ipc_lock);
-            if (g_ipc_pid == pid) {
+            if (g_ipc_pid == pid && (uint64_t)InterlockedCompareExchange64(&g_ipc_gen, 0, 0) == snap_gen) {
                 memcpy(g_ipc_state, next, sizeof(next));
             }
             ReleaseSRWLockExclusive(&g_ipc_lock);
+        } else {
+            CloseHandle(h);
+            ReleaseSRWLockExclusive(&g_ipc_io_lock);
         }
-        CloseHandle(h);
         WaitForSingleObject(g_ipc_wake, 350u);
     }
     return 0;
@@ -304,6 +467,7 @@ void tb_win_ipc_watch(const uint8_t *pipe, uint64_t plen, uint32_t pid) {
     if (!g_ipc_wake) {
         g_ipc_wake = CreateEventW(NULL, FALSE, FALSE, NULL);
     }
+    InterlockedIncrement64(&g_ipc_gen);
     AcquireSRWLockExclusive(&g_ipc_lock);
     if (pid == 0u || !pipe || plen == 0u) {
         g_ipc_pid = 0;
@@ -313,6 +477,7 @@ void tb_win_ipc_watch(const uint8_t *pipe, uint64_t plen, uint32_t pid) {
         g_ipc_state[2] = 0;
         g_ipc_state[3] = 0;
         g_ipc_state[5] = 0;
+        g_ipc_state[6] = 0;
     } else {
         tb_widen(pipe, plen, g_ipc_pipe, 128);
         g_ipc_pid = pid;
@@ -321,6 +486,7 @@ void tb_win_ipc_watch(const uint8_t *pipe, uint64_t plen, uint32_t pid) {
         g_ipc_state[2] = 0;
         g_ipc_state[3] = 0;
         g_ipc_state[5] = 0;
+        g_ipc_state[6] = 0;
     }
     ReleaseSRWLockExclusive(&g_ipc_lock);
     if (InterlockedCompareExchange(&g_ipc_started, 1, 0) == 0) {
@@ -332,10 +498,11 @@ void tb_win_ipc_watch(const uint8_t *pipe, uint64_t plen, uint32_t pid) {
 
 int32_t tb_win_ipc_state(int64_t *out, uint64_t cap) {
     if (!out || cap < 6u) return 0;
+    int count = cap >= 7u ? 7 : 6;
     AcquireSRWLockShared(&g_ipc_lock);
-    for (int i = 0; i < 6; i++) out[i] = g_ipc_state[i];
+    for (int i = 0; i < count; i++) out[i] = g_ipc_state[i];
     ReleaseSRWLockShared(&g_ipc_lock);
-    return 6;
+    return count;
 }
 
 /* ---------- Async YouTube InnerTube search + yt-dlp fallback ---------- */
@@ -954,6 +1121,8 @@ static char *tb_extract_storyboard_spec(const char *html, uint64_t *out_len) {
             else if (nx == '\\') ch = '\\';
             else if (nx == '"') ch = '"';
             else if (nx == 'u' && strncmp(p, "0026", 4) == 0) { ch = '&'; p += 4; }
+            else if (nx == 'u' && strncmp(p, "002f", 4) == 0) { ch = '/'; p += 4; }
+            else if (nx == 'u' && strncmp(p, "002F", 4) == 0) { ch = '/'; p += 4; }
             else if (nx == 'u' && strncmp(p, "003d", 4) == 0) { ch = '='; p += 4; }
             else if (nx == 'u' && strncmp(p, "003D", 4) == 0) { ch = '='; p += 4; }
             else { ch = nx; }
@@ -1588,6 +1757,9 @@ static WNDPROC g_tb_orig_wndproc = NULL;
 static int g_tb_subclassed = 0;
 static int g_tb_drag_mode = 0; // 0 none, 1 resize, 2 move (PiP)
 static int g_tb_drag_edge = 0;
+static int g_tb_drag_moved = 0;
+static ULONGLONG g_tb_pip_last_up_ms = 0;
+static volatile LONG g_tb_pip_toggle_req = 0;
 static POINT g_tb_drag_pt;
 static RECT g_tb_drag_rc;
 
@@ -1635,7 +1807,7 @@ static void tb_recalc_video_rect(HWND main_h) {
         if (vh < 120.0) vh = 120.0;
         vx = 0.0; vy = 0.0; vw = ww;
     } else {
-        double margin = 20.0, header_h = 56.0, ctrl_h = 50.0, info_h = 82.0;
+        double margin = 20.0, header_h = 56.0, video_tab_h = 34.0, ctrl_h = 50.0, info_h = 82.0;
         int show_side = (!g_tb_lm_theater && ww >= 880.0);
         double side_w = 0.0;
         if (show_side) {
@@ -1647,7 +1819,7 @@ static void tb_recalc_video_rect(HWND main_h) {
         double pw = ww - margin * 2.0 - gap - side_w;
         if (pw < 320.0) pw = 320.0;
         double px = margin;
-        double py = header_h + 6.0;
+        double py = header_h + video_tab_h + 6.0;
         double max_vh = g_tb_lm_theater ? (wh - py - ctrl_h - 86.0) : (wh - py - ctrl_h - info_h - 8.0);
         if (max_vh < 200.0) max_vh = 200.0;
         double want_vh = pw * 9.0 / 16.0;
@@ -1701,7 +1873,7 @@ static LRESULT CALLBACK tb_main_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
         }
     }
 
-    if (msg == WM_NCLBUTTONDOWN && !g_tb_fullscreen && wp >= HTLEFT && wp <= HTBOTTOMRIGHT) {
+    if (msg == WM_NCLBUTTONDOWN && !g_tb_fullscreen && !IsZoomed(hwnd) && wp >= HTLEFT && wp <= HTBOTTOMRIGHT) {
         g_tb_drag_mode = 1;
         g_tb_drag_edge = (int)wp;
         GetCursorPos(&g_tb_drag_pt);
@@ -1710,12 +1882,41 @@ static LRESULT CALLBACK tb_main_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
         return 0;
     }
 
+    if (g_tb_pip && (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK)) {
+        POINT pt;
+        pt.x = (int)(short)LOWORD(lp);
+        pt.y = (int)(short)HIWORD(lp);
+        RECT cr;
+        GetClientRect(hwnd, &cr);
+        UINT dpi = tb_dpi_of(hwnd);
+        double scale = (double)dpi / 96.0;
+        double lx = (double)pt.x / scale;
+        double ly = (double)pt.y / scale;
+        double ww = (double)(cr.right - cr.left) / scale;
+        double wh = (double)(cr.bottom - cr.top) / scale;
+        int on_top_btns = (lx >= ww - 78.0 && ly <= 44.0);
+        int on_bot_bar = (ly >= wh - 46.0);
+        if (!on_top_btns && !on_bot_bar) {
+            if (msg == WM_LBUTTONDBLCLK) {
+                InterlockedExchange(&g_tb_pip_toggle_req, 1);
+                return 0;
+            }
+            g_tb_drag_mode = 2;
+            g_tb_drag_moved = 0;
+            GetCursorPos(&g_tb_drag_pt);
+            GetWindowRect(hwnd, &g_tb_drag_rc);
+            SetCapture(hwnd);
+            return 0;
+        }
+    }
+
     if (msg == WM_MOUSEMOVE && g_tb_drag_mode != 0) {
         POINT cur;
         GetCursorPos(&cur);
         int dx = cur.x - g_tb_drag_pt.x;
         int dy = cur.y - g_tb_drag_pt.y;
         if (g_tb_drag_mode == 2) {
+            if (dx > 3 || dx < -3 || dy > 3 || dy < -3) g_tb_drag_moved = 1;
             SetWindowPos(hwnd, NULL, g_tb_drag_rc.left + dx, g_tb_drag_rc.top + dy, 0, 0,
                          SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
             return 0;
@@ -1748,8 +1949,20 @@ static LRESULT CALLBACK tb_main_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
     }
 
     if ((msg == WM_LBUTTONUP || msg == WM_CAPTURECHANGED) && g_tb_drag_mode != 0) {
+        int was_mode = g_tb_drag_mode;
+        int was_moved = g_tb_drag_moved;
         g_tb_drag_mode = 0;
+        g_tb_drag_moved = 0;
         if (msg == WM_LBUTTONUP) ReleaseCapture();
+        if (was_mode == 2 && msg == WM_LBUTTONUP && !was_moved) {
+            ULONGLONG now = GetTickCount64();
+            if (g_tb_pip_last_up_ms != 0ull && (now - g_tb_pip_last_up_ms) <= 400ull) {
+                g_tb_pip_last_up_ms = 0ull;
+                InterlockedExchange(&g_tb_pip_toggle_req, 1);
+            } else {
+                g_tb_pip_last_up_ms = now;
+            }
+        }
         return 0;
     }
 
@@ -1926,6 +2139,10 @@ void tb_win_set_pip(int32_t on) {
     } else if (!on && g_tb_pip) {
         g_tb_pip = 0;
         g_tb_lm_pip = 0;
+        g_tb_drag_mode = 0;
+        g_tb_drag_moved = 0;
+        g_tb_pip_last_up_ms = 0ull;
+        InterlockedExchange(&g_tb_pip_toggle_req, 0);
         SetWindowLongPtrW(h, GWL_STYLE, g_tb_pip_style);
         SetWindowPlacement(h, &g_tb_pip_wp);
         SetWindowPos(h, HWND_NOTOPMOST, 0, 0, 0, 0,
@@ -1934,11 +2151,604 @@ void tb_win_set_pip(int32_t on) {
     }
 }
 
+int32_t tb_win_pip_take_toggle(void) {
+    return (int32_t)InterlockedExchange(&g_tb_pip_toggle_req, 0);
+}
+
 void tb_win_start_drag(void) {
     HWND h = tb_main_window();
     if (!h) return;
     g_tb_drag_mode = 2;
+    g_tb_drag_moved = 0;
     GetCursorPos(&g_tb_drag_pt);
     GetWindowRect(h, &g_tb_drag_rc);
     SetCapture(h);
+}
+
+/* ---------- Downloads folder, native picker & open Explorer ---------- */
+
+static uint64_t tb_narrow_out(const wchar_t *ws, uint8_t *out, uint64_t cap) {
+    if (!ws || !out || cap == 0u) return 0u;
+    int n = WideCharToMultiByte(CP_UTF8, 0, ws, -1, (char *)out, (int)cap, NULL, NULL);
+    if (n <= 1) return 0u;
+    return (uint64_t)(n - 1);
+}
+
+uint64_t tb_win_downloads_dir(uint8_t *out, uint64_t cap) {
+    if (!out || cap == 0u) return 0u;
+    static const GUID kFolderDownloads = {
+        0x374DE290u, 0x123Fu, 0x4565u, { 0x91u, 0x64u, 0x39u, 0xC4u, 0x92u, 0x5Eu, 0x46u, 0x7Bu }
+    };
+    typedef HRESULT (WINAPI *FnKnownFolder)(const GUID *, DWORD, HANDLE, PWSTR *);
+    HMODULE sh = GetModuleHandleW(L"shell32.dll");
+    if (!sh) sh = LoadLibraryW(L"shell32.dll");
+    if (sh) {
+        FnKnownFolder fn = (FnKnownFolder)(void *)GetProcAddress(sh, "SHGetKnownFolderPath");
+        if (fn) {
+            PWSTR p = NULL;
+            if (SUCCEEDED(fn(&kFolderDownloads, 0u, NULL, &p)) && p) {
+                uint64_t n = tb_narrow_out(p, out, cap);
+                CoTaskMemFree(p);
+                if (n > 0u) return n;
+            }
+        }
+    }
+    wchar_t up[512];
+    DWORD ul = GetEnvironmentVariableW(L"USERPROFILE", up, 512u);
+    if (ul > 0u && ul < 480u) {
+        wchar_t path[540];
+        _snwprintf(path, 539u, L"%ls\\Downloads", up);
+        path[539] = 0;
+        return tb_narrow_out(path, out, cap);
+    }
+    return 0u;
+}
+
+static int CALLBACK tb_browse_cb(HWND hwnd, UINT umsg, LPARAM lp, LPARAM data) {
+    (void)lp;
+    if (umsg == BFFM_INITIALIZED && data != 0) {
+        SendMessageW(hwnd, BFFM_SETSELECTIONW, TRUE, data);
+    }
+    return 0;
+}
+
+uint64_t tb_win_pick_folder(const uint8_t *init, uint64_t ilen, uint8_t *out, uint64_t cap) {
+    if (!out || cap == 0u) return 0u;
+    wchar_t winit[512];
+    winit[0] = 0;
+    if (init && ilen > 0u) tb_widen(init, ilen, winit, 512);
+
+    BROWSEINFOW bi;
+    ZeroMemory(&bi, sizeof(bi));
+    bi.hwndOwner = tb_main_window();
+    bi.lpszTitle = L"Elegí la carpeta de descargas";
+    bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE | BIF_USENEWUI;
+    bi.lpfn = tb_browse_cb;
+    bi.lParam = (LPARAM)(winit[0] ? winit : NULL);
+    PIDLIST_ABSOLUTE pidl = SHBrowseForFolderW(&bi);
+    if (!pidl) return 0u;
+    wchar_t picked[MAX_PATH * 2];
+    picked[0] = 0;
+    uint64_t n = 0u;
+    if (SHGetPathFromIDListW(pidl, picked)) {
+        n = tb_narrow_out(picked, out, cap);
+    }
+    CoTaskMemFree(pidl);
+    return n;
+}
+
+int32_t tb_win_open_folder(const uint8_t *path, uint64_t plen) {
+    if (!path || plen == 0u) return 0;
+    wchar_t wpath[1024];
+    tb_widen(path, plen, wpath, 1024);
+    HINSTANCE r = ShellExecuteW(tb_main_window(), L"open", wpath, NULL, NULL, SW_SHOWNORMAL);
+    return ((intptr_t)r > 32) ? 1 : 0;
+}
+
+/* ---------- Process tree kill helper ---------- */
+
+static void tb_kill_tree(DWORD root_pid) {
+    if (root_pid == 0u) return;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0u);
+    if (snap != INVALID_HANDLE_VALUE) {
+        PROCESSENTRY32W pe;
+        pe.dwSize = (DWORD)sizeof(pe);
+        if (Process32FirstW(snap, &pe)) {
+            do {
+                if (pe.th32ParentProcessID == root_pid && pe.th32ProcessID != root_pid) {
+                    tb_kill_tree(pe.th32ProcessID);
+                }
+            } while (Process32NextW(snap, &pe));
+        }
+        CloseHandle(snap);
+    }
+    tb_win_proc_kill((uint32_t)root_pid);
+}
+
+/* ---------- Async yt-dlp JSON probe (-J) ---------- */
+
+static SRWLOCK g_dlp_lock = SRWLOCK_INIT;
+static volatile LONG64 g_dlp_gen = 0;
+static uint64_t g_dlp_res_gen = 0;
+static int32_t g_dlp_status = 0; // 0 pending, 1 ok, 2 err
+static char *g_dlp_buf = NULL;
+static uint64_t g_dlp_len = 0;
+
+typedef struct {
+    uint64_t gen;
+    char *ytdlp;
+    char *url;
+} TbProbeArgs;
+
+static DWORD WINAPI tb_dl_probe_thread(LPVOID param) {
+    TbProbeArgs *a = (TbProbeArgs *)param;
+    if (!a) return 0;
+
+    wchar_t wy[1024], wu[1024], line[2400];
+    tb_widen((const uint8_t *)a->ytdlp, strlen(a->ytdlp), wy, 1024);
+    tb_widen((const uint8_t *)a->url, strlen(a->url), wu, 1024);
+    size_t pos = 0;
+    tb_arg_quote_w(line, &pos, 2400u, wy);
+    tb_append_w(line, &pos, 2400u, L" -J --no-playlist --no-warnings --no-update --socket-timeout 15 --skip-download ");
+    tb_arg_quote_w(line, &pos, 2400u, wu);
+    line[pos] = 0;
+
+    SECURITY_ATTRIBUTES sa;
+    ZeroMemory(&sa, sizeof(sa));
+    sa.nLength = (DWORD)sizeof(sa);
+    sa.bInheritHandle = TRUE;
+    HANDLE rpipe = NULL, wpipe = NULL;
+    HANDLE nul = CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, NULL);
+    if (!CreatePipe(&rpipe, &wpipe, &sa, 0u)) {
+        if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
+        AcquireSRWLockExclusive(&g_dlp_lock);
+        if ((uint64_t)InterlockedCompareExchange64(&g_dlp_gen, 0, 0) == a->gen) {
+            g_dlp_res_gen = a->gen;
+            g_dlp_status = 2;
+        }
+        ReleaseSRWLockExclusive(&g_dlp_lock);
+        free(a->ytdlp); free(a->url); free(a);
+        return 0;
+    }
+    SetHandleInformation(rpipe, HANDLE_FLAG_INHERIT, 0u);
+
+    STARTUPINFOW si;
+    ZeroMemory(&si, sizeof(si));
+    si.cb = (DWORD)sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    si.hStdInput = nul;
+    si.hStdOutput = wpipe;
+    si.hStdError = nul;
+    PROCESS_INFORMATION pi;
+    ZeroMemory(&pi, sizeof(pi));
+    BOOL ok = CreateProcessW(NULL, line, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi);
+    CloseHandle(wpipe);
+    if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
+
+    char *buf = NULL;
+    uint64_t len = 0u;
+    int32_t st = 2;
+    if (ok) {
+        size_t cap = 65536u;
+        size_t max_b = 16u * 1024u * 1024u;
+        buf = (char *)malloc(cap);
+        if (buf) {
+            for (;;) {
+                char chunk[8192];
+                DWORD rd = 0;
+                if (!ReadFile(rpipe, chunk, (DWORD)sizeof(chunk), &rd, NULL) || rd == 0u) break;
+                if (len + (uint64_t)rd + 1u > (uint64_t)max_b) break;
+                if (len + (uint64_t)rd + 1u > (uint64_t)cap) {
+                    size_t nc = cap * 2u;
+                    while (nc < (size_t)len + (size_t)rd + 1u) nc *= 2u;
+                    char *nb = (char *)realloc(buf, nc);
+                    if (!nb) break;
+                    buf = nb;
+                    cap = nc;
+                }
+                memcpy(buf + len, chunk, (size_t)rd);
+                len += (uint64_t)rd;
+            }
+            buf[len] = 0;
+        }
+        WaitForSingleObject(pi.hProcess, 15000u);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        if (buf && len > 20u) st = 1;
+    }
+    CloseHandle(rpipe);
+
+    AcquireSRWLockExclusive(&g_dlp_lock);
+    if ((uint64_t)InterlockedCompareExchange64(&g_dlp_gen, 0, 0) == a->gen) {
+        free(g_dlp_buf);
+        g_dlp_buf = (st == 1) ? buf : NULL;
+        g_dlp_len = (st == 1) ? len : 0u;
+        if (st != 1 && buf) free(buf);
+        g_dlp_res_gen = a->gen;
+        g_dlp_status = st;
+    } else {
+        if (buf) free(buf);
+    }
+    ReleaseSRWLockExclusive(&g_dlp_lock);
+    free(a->ytdlp); free(a->url); free(a);
+    return 0;
+}
+
+uint64_t tb_win_dl_probe_start(const uint8_t *ytdlp, uint64_t ylen, const uint8_t *url, uint64_t ulen) {
+    if (!ytdlp || ylen == 0u || !url || ulen == 0u) return 0u;
+    uint64_t gen = (uint64_t)InterlockedIncrement64(&g_dlp_gen);
+    AcquireSRWLockExclusive(&g_dlp_lock);
+    g_dlp_status = 0;
+    g_dlp_res_gen = 0;
+    ReleaseSRWLockExclusive(&g_dlp_lock);
+    TbProbeArgs *a = (TbProbeArgs *)malloc(sizeof(TbProbeArgs));
+    if (!a) return 0u;
+    a->gen = gen;
+    a->ytdlp = tb_dup_bytes(ytdlp, ylen);
+    a->url = tb_dup_bytes(url, ulen);
+    HANDLE t = CreateThread(NULL, 0, tb_dl_probe_thread, a, 0, NULL);
+    if (t) CloseHandle(t);
+    else { free(a->ytdlp); free(a->url); free(a); return 0u; }
+    return gen;
+}
+
+int32_t tb_win_dl_probe_poll(uint64_t gen) {
+    if (gen == 0u) return 2;
+    uint64_t cur = (uint64_t)InterlockedCompareExchange64(&g_dlp_gen, 0, 0);
+    if (cur != gen) return -1;
+    AcquireSRWLockShared(&g_dlp_lock);
+    int32_t st = (g_dlp_res_gen == gen) ? g_dlp_status : 0;
+    ReleaseSRWLockShared(&g_dlp_lock);
+    return st;
+}
+
+uint64_t tb_win_dl_probe_len(uint64_t gen) {
+    AcquireSRWLockShared(&g_dlp_lock);
+    uint64_t n = (g_dlp_res_gen == gen && g_dlp_buf) ? g_dlp_len : 0u;
+    ReleaseSRWLockShared(&g_dlp_lock);
+    return n;
+}
+
+uint64_t tb_win_dl_probe_copy(uint64_t gen, uint8_t *out, uint64_t cap) {
+    if (!out || cap == 0u) return 0u;
+    AcquireSRWLockShared(&g_dlp_lock);
+    uint64_t n = 0u;
+    if (g_dlp_res_gen == gen && g_dlp_buf) {
+        n = g_dlp_len < cap ? g_dlp_len : cap;
+        memcpy(out, g_dlp_buf, (size_t)n);
+    }
+    ReleaseSRWLockShared(&g_dlp_lock);
+    return n;
+}
+
+/* ---------- Async yt-dlp download runner ---------- */
+
+static SRWLOCK g_dl_lock = SRWLOCK_INIT;
+static volatile LONG64 g_dl_gen = 0;
+static volatile LONG g_dl_cancel = 0;
+static volatile LONG g_dl_pid = 0;
+static uint64_t g_dl_res_gen = 0;
+static int32_t g_dl_status = 0; // 0 running, 1 done ok, 2 err, 3 cancelled
+static int32_t g_dl_permille = 0;
+static char g_dl_msg[512] = "";
+static char g_dl_file[1024] = "";
+
+static void tb_dl_set_msg(int32_t pm, const char *msg) {
+    AcquireSRWLockExclusive(&g_dl_lock);
+    if (pm >= 0) g_dl_permille = pm > 1000 ? 1000 : pm;
+    if (msg && msg[0]) {
+        strncpy_s(g_dl_msg, sizeof(g_dl_msg), msg, _TRUNCATE);
+    }
+    ReleaseSRWLockExclusive(&g_dl_lock);
+}
+
+static void tb_dl_set_file(const char *path) {
+    if (!path || !path[0]) return;
+    AcquireSRWLockExclusive(&g_dl_lock);
+    strncpy_s(g_dl_file, sizeof(g_dl_file), path, _TRUNCATE);
+    ReleaseSRWLockExclusive(&g_dl_lock);
+}
+
+static void tb_dl_handle_line(const char *line) {
+    while (*line == ' ' || *line == '\t' || *line == '\r') line++;
+    if (!line[0]) return;
+    if (strncmp(line, "TBPROG|", 7) == 0) {
+        const char *p = line + 7;
+        const char *bar1 = strchr(p, '|');
+        char pct[48] = "", spd[64] = "", eta[48] = "";
+        if (bar1) {
+            size_t n1 = (size_t)(bar1 - p);
+            if (n1 >= sizeof(pct)) n1 = sizeof(pct) - 1u;
+            memcpy(pct, p, n1); pct[n1] = 0;
+            const char *p2 = bar1 + 1;
+            const char *bar2 = strchr(p2, '|');
+            if (bar2) {
+                size_t n2 = (size_t)(bar2 - p2);
+                if (n2 >= sizeof(spd)) n2 = sizeof(spd) - 1u;
+                memcpy(spd, p2, n2); spd[n2] = 0;
+                strncpy_s(eta, sizeof(eta), bar2 + 1, _TRUNCATE);
+            } else {
+                strncpy_s(spd, sizeof(spd), p2, _TRUNCATE);
+            }
+        } else {
+            strncpy_s(pct, sizeof(pct), p, _TRUNCATE);
+        }
+        // Trim leading/trailing spaces
+        char *ps = pct; while (*ps == ' ') ps++;
+        double val = strtod(ps, NULL);
+        int32_t pm = (val >= 0.0) ? (int32_t)(val * 10.0 + 0.5) : -1;
+        if (pm > 1000) pm = 1000;
+        char *ss = spd; while (*ss == ' ') ss++;
+        char *es = eta; while (*es == ' ') es++;
+        char out[256];
+        if (ss[0] && strstr(ss, "Unknown") == NULL && es[0] && strstr(es, "Unknown") == NULL) {
+            snprintf(out, sizeof(out), "%s · %s · ETA %s", ps[0] ? ps : "Descargando…", ss, es);
+        } else if (ss[0] && strstr(ss, "Unknown") == NULL) {
+            snprintf(out, sizeof(out), "%s · %s", ps[0] ? ps : "Descargando…", ss);
+        } else {
+            snprintf(out, sizeof(out), "%s", ps[0] ? ps : "Descargando…");
+        }
+        tb_dl_set_msg(pm, out);
+        return;
+    }
+    if (strncmp(line, "[Merger]", 8) == 0) {
+        tb_dl_set_msg(950, "Uniendo video y audio…");
+        const char *q = strchr(line, '"');
+        if (q) {
+            const char *q2 = strrchr(q + 1, '"');
+            if (q2 && q2 > q + 1) {
+                char f[1024];
+                size_t n = (size_t)(q2 - (q + 1));
+                if (n >= sizeof(f)) n = sizeof(f) - 1u;
+                memcpy(f, q + 1, n); f[n] = 0;
+                tb_dl_set_file(f);
+            }
+        }
+        return;
+    }
+    if (strncmp(line, "[ExtractAudio]", 14) == 0) {
+        tb_dl_set_msg(960, "Convirtiendo audio…");
+        const char *dp = strstr(line, "Destination: ");
+        if (dp) tb_dl_set_file(dp + 13);
+        return;
+    }
+    if (strncmp(line, "[EmbedSubtitle]", 15) == 0) { tb_dl_set_msg(975, "Incrustando subtítulos…"); return; }
+    if (strncmp(line, "[EmbedThumbnail]", 16) == 0) { tb_dl_set_msg(985, "Incrustando portada…"); return; }
+    if (strncmp(line, "[Metadata]", 10) == 0) { tb_dl_set_msg(990, "Guardando metadatos…"); return; }
+    if (strncmp(line, "[SponsorBlock]", 14) == 0) { tb_dl_set_msg(995, "Quitando sponsors…"); return; }
+    if (strncmp(line, "[SubtitlesConvertor]", 20) == 0) { tb_dl_set_msg(940, "Convirtiendo subtítulos…"); return; }
+    if (strncmp(line, "[VideoRemuxer]", 14) == 0) { tb_dl_set_msg(955, "Ajustando contenedor…"); return; }
+    const char *dst = strstr(line, "Destination: ");
+    if (dst) { tb_dl_set_file(dst + 13); return; }
+    const char *alr = strstr(line, " has already been downloaded");
+    if (alr && strncmp(line, "[download] ", 11) == 0) {
+        char f[1024];
+        size_t n = (size_t)(alr - (line + 11));
+        if (n >= sizeof(f)) n = sizeof(f) - 1u;
+        memcpy(f, line + 11, n); f[n] = 0;
+        tb_dl_set_file(f);
+        tb_dl_set_msg(1000, "El archivo ya estaba descargado");
+        return;
+    }
+    if (strncmp(line, "ERROR:", 6) == 0) {
+        tb_dl_set_msg(-1, line);
+    }
+}
+
+typedef struct {
+    uint64_t gen;
+    char *ytdlp;
+    char *args_nl;
+} TbDlArgs;
+
+static DWORD WINAPI tb_dl_thread(LPVOID param) {
+    TbDlArgs *a = (TbDlArgs *)param;
+    if (!a) return 0;
+
+    size_t cmd_cap = 8192u;
+    wchar_t *cmd = (wchar_t *)malloc(cmd_cap * sizeof(wchar_t));
+    if (!cmd) {
+        free(a->ytdlp); free(a->args_nl); free(a);
+        return 0;
+    }
+    size_t pos = 0u;
+    wchar_t wy[1024];
+    tb_widen((const uint8_t *)a->ytdlp, strlen(a->ytdlp), wy, 1024);
+    tb_arg_quote_w(cmd, &pos, cmd_cap, wy);
+
+    char *scan = a->args_nl;
+    while (scan && *scan) {
+        char *nl = strchr(scan, '\n');
+        if (nl) *nl = 0;
+        if (scan[0]) {
+            wchar_t wa[1536];
+            tb_widen((const uint8_t *)scan, strlen(scan), wa, 1536);
+            tb_append_w(cmd, &pos, cmd_cap, L" ");
+            tb_arg_quote_w(cmd, &pos, cmd_cap, wa);
+        }
+        scan = nl ? (nl + 1) : NULL;
+    }
+    cmd[pos] = 0;
+
+    SECURITY_ATTRIBUTES sa;
+    ZeroMemory(&sa, sizeof(sa));
+    sa.nLength = (DWORD)sizeof(sa);
+    sa.bInheritHandle = TRUE;
+    HANDLE rpipe = NULL, wpipe = NULL;
+    HANDLE nul = CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, NULL);
+    if (!CreatePipe(&rpipe, &wpipe, &sa, 0u)) {
+        if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
+        free(cmd);
+        AcquireSRWLockExclusive(&g_dl_lock);
+        if ((uint64_t)InterlockedCompareExchange64(&g_dl_gen, 0, 0) == a->gen) {
+            g_dl_res_gen = a->gen;
+            g_dl_status = 2;
+            strncpy_s(g_dl_msg, sizeof(g_dl_msg), "No se pudo crear pipe para descarga.", _TRUNCATE);
+        }
+        ReleaseSRWLockExclusive(&g_dl_lock);
+        free(a->ytdlp); free(a->args_nl); free(a);
+        return 0;
+    }
+    SetHandleInformation(rpipe, HANDLE_FLAG_INHERIT, 0u);
+
+    STARTUPINFOW si;
+    ZeroMemory(&si, sizeof(si));
+    si.cb = (DWORD)sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    si.hStdInput = nul;
+    si.hStdOutput = wpipe;
+    si.hStdError = wpipe;
+    PROCESS_INFORMATION pi;
+    ZeroMemory(&pi, sizeof(pi));
+    tb_dl_set_msg(0, "Iniciando yt-dlp…");
+    BOOL ok = CreateProcessW(NULL, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi);
+    free(cmd);
+    CloseHandle(wpipe);
+    if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
+
+    int32_t final_st = 2;
+    if (!ok) {
+        tb_dl_set_msg(0, "No se pudo ejecutar yt-dlp.exe");
+    } else {
+        InterlockedExchange(&g_dl_pid, (LONG)pi.dwProcessId);
+        char linebuf[2048];
+        size_t lpos = 0u;
+        char chunk[1024];
+        for (;;) {
+            if (InterlockedCompareExchange(&g_dl_cancel, 0, 0) != 0) {
+                tb_kill_tree(pi.dwProcessId);
+                break;
+            }
+            DWORD rd = 0;
+            if (!ReadFile(rpipe, chunk, (DWORD)sizeof(chunk), &rd, NULL) || rd == 0u) break;
+            for (DWORD i = 0; i < rd; i++) {
+                char c = chunk[i];
+                if (c == '\n' || c == '\r') {
+                    if (lpos > 0u) {
+                        linebuf[lpos] = 0;
+                        tb_dl_handle_line(linebuf);
+                        lpos = 0u;
+                    }
+                } else if (lpos + 1u < sizeof(linebuf)) {
+                    linebuf[lpos++] = c;
+                }
+            }
+        }
+        if (lpos > 0u) {
+            linebuf[lpos] = 0;
+            tb_dl_handle_line(linebuf);
+        }
+        WaitForSingleObject(pi.hProcess, 5000u);
+        DWORD exit_code = 1u;
+        GetExitCodeProcess(pi.hProcess, &exit_code);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        InterlockedExchange(&g_dl_pid, 0);
+        if (InterlockedCompareExchange(&g_dl_cancel, 0, 0) != 0) {
+            final_st = 3;
+            tb_dl_set_msg(-1, "Descarga cancelada");
+        } else if (exit_code == 0u) {
+            final_st = 1;
+            tb_dl_set_msg(1000, "Descarga completada");
+        } else {
+            final_st = 2;
+        }
+    }
+    CloseHandle(rpipe);
+
+    AcquireSRWLockExclusive(&g_dl_lock);
+    if ((uint64_t)InterlockedCompareExchange64(&g_dl_gen, 0, 0) == a->gen) {
+        g_dl_res_gen = a->gen;
+        g_dl_status = final_st;
+    }
+    ReleaseSRWLockExclusive(&g_dl_lock);
+    free(a->ytdlp); free(a->args_nl); free(a);
+    return 0;
+}
+
+uint64_t tb_win_dl_start(const uint8_t *ytdlp, uint64_t ylen, const uint8_t *args_nl, uint64_t alen) {
+    if (!ytdlp || ylen == 0u || !args_nl || alen == 0u) return 0u;
+    LONG prev_pid = InterlockedCompareExchange(&g_dl_pid, 0, 0);
+    if (prev_pid != 0) {
+        InterlockedExchange(&g_dl_cancel, 1);
+        tb_kill_tree((DWORD)prev_pid);
+    }
+    uint64_t gen = (uint64_t)InterlockedIncrement64(&g_dl_gen);
+    InterlockedExchange(&g_dl_cancel, 0);
+    AcquireSRWLockExclusive(&g_dl_lock);
+    g_dl_res_gen = 0;
+    g_dl_status = 0;
+    g_dl_permille = 0;
+    g_dl_msg[0] = 0;
+    g_dl_file[0] = 0;
+    ReleaseSRWLockExclusive(&g_dl_lock);
+
+    TbDlArgs *a = (TbDlArgs *)malloc(sizeof(TbDlArgs));
+    if (!a) return 0u;
+    a->gen = gen;
+    a->ytdlp = tb_dup_bytes(ytdlp, ylen);
+    a->args_nl = tb_dup_bytes(args_nl, alen);
+    HANDLE t = CreateThread(NULL, 0, tb_dl_thread, a, 0, NULL);
+    if (t) CloseHandle(t);
+    else { free(a->ytdlp); free(a->args_nl); free(a); return 0u; }
+    return gen;
+}
+
+void tb_win_dl_cancel(void) {
+    InterlockedExchange(&g_dl_cancel, 1);
+    LONG pid = InterlockedCompareExchange(&g_dl_pid, 0, 0);
+    if (pid != 0) tb_kill_tree((DWORD)pid);
+}
+
+int32_t tb_win_dl_poll(uint64_t gen) {
+    if (gen == 0u) return 2;
+    uint64_t cur = (uint64_t)InterlockedCompareExchange64(&g_dl_gen, 0, 0);
+    if (cur != gen) return -1;
+    AcquireSRWLockShared(&g_dl_lock);
+    int32_t st = (g_dl_res_gen == gen) ? g_dl_status : 0;
+    ReleaseSRWLockShared(&g_dl_lock);
+    return st;
+}
+
+int32_t tb_win_dl_permille(void) {
+    AcquireSRWLockShared(&g_dl_lock);
+    int32_t pm = g_dl_permille;
+    ReleaseSRWLockShared(&g_dl_lock);
+    return pm;
+}
+
+uint64_t tb_win_dl_status_len(void) {
+    AcquireSRWLockShared(&g_dl_lock);
+    uint64_t n = (uint64_t)strlen(g_dl_msg);
+    ReleaseSRWLockShared(&g_dl_lock);
+    return n;
+}
+
+uint64_t tb_win_dl_status_copy(uint8_t *out, uint64_t cap) {
+    if (!out || cap == 0u) return 0u;
+    AcquireSRWLockShared(&g_dl_lock);
+    uint64_t n = (uint64_t)strlen(g_dl_msg);
+    if (n > cap) n = cap;
+    if (n > 0u) memcpy(out, g_dl_msg, (size_t)n);
+    ReleaseSRWLockShared(&g_dl_lock);
+    return n;
+}
+
+uint64_t tb_win_dl_file_len(void) {
+    AcquireSRWLockShared(&g_dl_lock);
+    uint64_t n = (uint64_t)strlen(g_dl_file);
+    ReleaseSRWLockShared(&g_dl_lock);
+    return n;
+}
+
+uint64_t tb_win_dl_file_copy(uint8_t *out, uint64_t cap) {
+    if (!out || cap == 0u) return 0u;
+    AcquireSRWLockShared(&g_dl_lock);
+    uint64_t n = (uint64_t)strlen(g_dl_file);
+    if (n > cap) n = cap;
+    if (n > 0u) memcpy(out, g_dl_file, (size_t)n);
+    ReleaseSRWLockShared(&g_dl_lock);
+    return n;
 }

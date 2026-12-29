@@ -27,14 +27,17 @@ pub fn app_dir() -> str needs { std.sys.Process } {
 
 /// Busca `name` en los directorios de PATH.
 priv fn which(name: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let is_win = std.os.target() is .Windows
+    let psep = if is_win { ";" } else { ":" }
+    let dsep = if is_win { "\\" } else { "/" }
     match std.sys.Env.var("PATH") {
         .Some(p) => {
-            for dir in p.split(";") {
+            for dir in p.split(psep) {
                 let d = std.text.trim(dir)
                 if d.len() == 0 {
                     continue
                 }
-                let cand = "${d}\\${name}"
+                let cand = "${d}${dsep}${name}"
                 if exists(cand) {
                     return cand
                 }
@@ -99,6 +102,10 @@ pub fn find_tools() -> Tools needs { std.sys.Env, std.sys.Fs, std.sys.Process } 
     if ytdlp.len() == 0 && dir.len() > 0 {
         let y2 = under(dir.clone(), ["bin", "yt-dlp.exe"])
         if exists(y2) { ytdlp = y2 }
+    }
+    if ytdlp.len() == 0 && parent.len() > 0 {
+        let y3 = under(parent.clone(), ["bin", "yt-dlp.exe"])
+        if exists(y3) { ytdlp = y3 }
     }
     if ytdlp.len() == 0 {
         ytdlp = which("yt-dlp.exe")
@@ -311,7 +318,18 @@ pub fn ipc_send(pipe: str, line: str) -> bool needs { std.sys.Fs, tubo.win.WinTu
 
 /// Ordenes para mpv (lineas del protocolo JSON IPC).
 pub fn cmd_pause() -> str { "{\"command\":[\"cycle\",\"pause\"]}" }
+pub fn cmd_set_pause(on: bool) -> str {
+    let v = if on { "true" } else { "false" }
+    "{\"command\":[\"set_property\",\"pause\",$v]}"
+}
 pub fn cmd_mute() -> str { "{\"command\":[\"cycle\",\"mute\"]}" }
+pub fn cmd_set_mute(on: bool) -> str {
+    let v = if on { "true" } else { "false" }
+    "{\"command\":[\"set_property\",\"mute\",$v]}"
+}
+pub fn cmd_replay() -> str {
+    "{\"command\":[\"set_property\",\"start\",\"none\"]}\n{\"command\":[\"seek\",0,\"absolute\"]}\n{\"command\":[\"set_property\",\"pause\",false]}"
+}
 pub fn cmd_seek(secs: i64) -> str { "{\"command\":[\"seek\",$secs,\"relative\"]}" }
 pub fn cmd_seek_abs(secs: i64) -> str { "{\"command\":[\"seek\",$secs,\"absolute\"]}" }
 pub fn cmd_seek_exact(secs: i64) -> str { "{\"command\":[\"seek\",$secs,\"absolute\",\"exact\"]}" }
@@ -326,33 +344,53 @@ pub fn cmd_set_sub(on: bool) -> str {
     let v = if on { "true" } else { "false" }
     "{\"command\":[\"set_property\",\"sub-visibility\",$v]}"
 }
+pub fn cmd_set_sub_style(st_raw: tubo.core.SubStyle) -> str {
+    let st = tubo.core.SubStyle.clamp(st_raw)
+    let ef = tubo.core.json_escape(st.font)
+    let ec = tubo.core.json_escape(st.color)
+    let eb = tubo.core.json_escape(tubo.core.SubStyle.border_style(st.clone_s()))
+    let ebc = tubo.core.json_escape(tubo.core.SubStyle.back_color(st.clone_s()))
+    let esl = tubo.core.json_escape(st.slang)
+    let bval = if st.bold { "true" } else { "false" }
+    "{\"command\":[\"set_property\",\"slang\",\"$esl\"]}\n{\"command\":[\"set_property\",\"sub-font\",\"$ef\"]}\n{\"command\":[\"set_property\",\"sub-font-size\",${st.size}]}\n{\"command\":[\"set_property\",\"sub-color\",\"$ec\"]}\n{\"command\":[\"set_property\",\"sub-border-style\",\"$eb\"]}\n{\"command\":[\"set_property\",\"sub-back-color\",\"$ebc\"]}\n{\"command\":[\"set_property\",\"sub-border-size\",${st.border_size}]}\n{\"command\":[\"set_property\",\"sub-shadow-offset\",${st.shadow_offset}]}\n{\"command\":[\"set_property\",\"sub-bold\",$bval]}\n{\"command\":[\"set_property\",\"sub-pos\",${st.pos}]}\n{\"command\":[\"set_property\",\"sub-margin-y\",${st.margin_y}]}\n{\"command\":[\"set_property\",\"sub-ass-override\",\"force\"]}"
+}
+pub fn cmd_set_audio(volume_pct: i64, muted: bool, boost: bool) -> str {
+    let (mpv_vol, af) = tubo.core.audio_mpv_params(volume_pct, boost)
+    let eff_mute = muted || volume_pct <= 0i64
+    let mstr = if eff_mute { "true" } else { "false" }
+    let eaf = tubo.core.json_escape(af)
+    "{\"command\":[\"set_property\",\"mute\",$mstr]}\n{\"command\":[\"set_property\",\"volume\",$mpv_vol]}\n{\"command\":[\"set_property\",\"af\",\"$eaf\"]}"
+}
 pub fn cmd_set_audio_boost(on: bool) -> str {
-    if on {
-        "{\"command\":[\"set_property\",\"af\",\"lavfi=[volume=6dB,alimiter=limit=0.95:level=0]\"]}"
-    } else {
-        "{\"command\":[\"set_property\",\"af\",\"\"]}"
-    }
+    cmd_set_audio(100i64, false, on)
 }
 pub fn cmd_fullscreen() -> str { "{\"command\":[\"cycle\",\"fullscreen\"]}" }
 pub fn cmd_quit() -> str { "{\"command\":[\"quit\"]}" }
 
 /// Cambia el video en el mpv ya abierto via IPC sin matar/relanzar el proceso.
-pub fn switch_video(pipe: str, url: str, title: str, fmt: str, start_secs: i64) -> bool needs { std.sys.Fs, tubo.win.WinTubo } {
+pub fn switch_video(pipe: str, url: str, title: str, fmt: str, start_secs: i64, start_paused: bool, speed_pct: i64, loop_video: bool, sub_on: bool) -> bool needs { std.sys.Fs, tubo.win.WinTubo } {
     if pipe.len() == 0 {
         return false
     }
     let ef = tubo.core.json_escape(fmt)
     let et = tubo.core.json_escape(title)
     let eu = tubo.core.json_escape(url)
-    let _ = ipc_send(pipe.clone(), "{\"command\":[\"set_property\",\"ytdl-format\",\"$ef\"]}")
-    let _ = ipc_send(pipe.clone(), "{\"command\":[\"set_property\",\"force-media-title\",\"$et\"]}")
-    if start_secs > 5i64 {
-        let _ = ipc_send(pipe.clone(), "{\"command\":[\"set_property\",\"start\",\"$start_secs\"]}")
+    let start_cmd = if start_secs > 5i64 {
+        "{\"command\":[\"set_property\",\"start\",\"$start_secs\"]}"
     } else {
-        let _ = ipc_send(pipe.clone(), "{\"command\":[\"set_property\",\"start\",\"none\"]}")
+        "{\"command\":[\"set_property\",\"start\",\"none\"]}"
     }
-    let _ = ipc_send(pipe.clone(), "{\"command\":[\"set_property\",\"pause\",false]}")
-    ipc_send(pipe, "{\"command\":[\"loadfile\",\"$eu\",\"replace\"]}")
+    let sp = tubo.core.speed_mpv_str(speed_pct)
+    let lp = if loop_video { "inf" } else { "no" }
+    let sv = if sub_on { "true" } else { "false" }
+    let pv = if start_paused { "true" } else { "false" }
+    let batch = "{\"command\":[\"set_property\",\"ytdl-format\",\"$ef\"]}\n{\"command\":[\"set_property\",\"force-media-title\",\"$et\"]}\n${start_cmd}\n{\"command\":[\"set_property\",\"speed\",$sp]}\n{\"command\":[\"set_property\",\"loop-file\",\"$lp\"]}\n{\"command\":[\"set_property\",\"sub-visibility\",$sv]}\n{\"command\":[\"set_property\",\"pause\",$pv]}\n{\"command\":[\"loadfile\",\"$eu\",\"replace\"]}"
+    let ok = ipc_send(pipe, batch)
+    if ok && std.os.target() is .Windows {
+        let start_ms = if start_secs > 5i64 { start_secs * 1000i64 } else { 0i64 }
+        tubo.win.ipc_reset(start_ms)
+    }
+    ok
 }
 
 /// true si el proceso `pid` sigue vivo.
@@ -368,26 +406,47 @@ pub fn process_alive(pid: u32) -> bool needs { std.sys.Process, tubo.win.WinTubo
 }
 
 /// Lanza mpv embebido en `wid` (una sola ventana) o sin ventana en modo Audio.
-pub fn play(mpv: str, ytdlp: str, ffmpeg: str, url: str, title: str, pipe: str, quality: tubo.core.Quality, wid: u64, start_secs: i64, volume: i64, audio_boost: bool, speed_pct: i64) -> Result<u32, str> needs { std.sys.Process, std.sys.Env } {
+pub fn play(mpv: str, ytdlp: str, ffmpeg: str, url: str, title: str, pipe: str, quality: tubo.core.Quality, wid: u64, start_secs: i64, volume: i64, muted: bool, audio_boost: bool, speed_pct: i64, loop_video: bool, sub_on: bool, sub_style_raw: tubo.core.SubStyle, start_paused: bool) -> Result<u32, str> needs { std.sys.Process, std.sys.Env } {
     if mpv.len() == 0 {
         return .Err("No se encontró mpv.exe (TUBO_MPV o bin/mpv/mpv.exe)")
     }
     let audio_only = quality is .Audio
     let fmt = tubo.core.ytdl_format(quality, ffmpeg.len() > 0)
-    let vol = if volume < 0i64 { 0i64 } else if volume > 150i64 { 150i64 } else { volume }
+    let (mpv_vol, af) = tubo.core.audio_mpv_params(volume, audio_boost)
+    let st = tubo.core.SubStyle.clamp(sub_style_raw)
     let cmd = std.sys.command(mpv)
     std.sys.arg(mut cmd, "--no-terminal")
-    std.sys.arg(mut cmd, "--ao=wasapi")
-    std.sys.arg(mut cmd, "--volume-max=200")
-    std.sys.arg(mut cmd, "--volume=$vol")
-    if audio_boost {
-        std.sys.arg(mut cmd, "--af=lavfi=[volume=6dB,alimiter=limit=0.95:level=0]")
+    std.sys.arg(mut cmd, "--ao=wasapi,sdl,openal,")
+    std.sys.arg(mut cmd, "--volume-max=100")
+    std.sys.arg(mut cmd, "--volume=$mpv_vol")
+    if muted || volume <= 0i64 {
+        std.sys.arg(mut cmd, "--mute=yes")
+    }
+    if af.len() > 0 {
+        std.sys.arg(mut cmd, "--af=$af")
+    }
+    if start_paused {
+        std.sys.arg(mut cmd, "--pause=yes")
     }
     if speed_pct != 100i64 {
         std.sys.arg(mut cmd, "--speed=${tubo.core.speed_mpv_str(speed_pct)}")
     }
-    std.sys.arg(mut cmd, "--slang=es,es-419,en")
-    std.sys.arg(mut cmd, "--sub-visibility=no")
+    if loop_video {
+        std.sys.arg(mut cmd, "--loop-file=inf")
+    }
+    std.sys.arg(mut cmd, "--slang=${st.slang}")
+    std.sys.arg(mut cmd, "--sub-font=${st.font}")
+    std.sys.arg(mut cmd, "--sub-font-size=${st.size}")
+    std.sys.arg(mut cmd, "--sub-color=${st.color}")
+    std.sys.arg(mut cmd, "--sub-border-style=${tubo.core.SubStyle.border_style(st.clone_s())}")
+    std.sys.arg(mut cmd, "--sub-back-color=${tubo.core.SubStyle.back_color(st.clone_s())}")
+    std.sys.arg(mut cmd, "--sub-border-size=${st.border_size}")
+    std.sys.arg(mut cmd, "--sub-shadow-offset=${st.shadow_offset}")
+    std.sys.arg(mut cmd, if st.bold { "--sub-bold=yes" } else { "--sub-bold=no" })
+    std.sys.arg(mut cmd, "--sub-pos=${st.pos}")
+    std.sys.arg(mut cmd, "--sub-margin-y=${st.margin_y}")
+    std.sys.arg(mut cmd, "--sub-ass-override=force")
+    std.sys.arg(mut cmd, if sub_on { "--sub-visibility=yes" } else { "--sub-visibility=no" })
     std.sys.arg(mut cmd, "--hr-seek=yes")
     std.sys.arg(mut cmd, "--hr-seek-framedrop=yes")
     std.sys.arg(mut cmd, "--demuxer-seekable-cache=yes")
@@ -461,6 +520,18 @@ pub fn play(mpv: str, ytdlp: str, ffmpeg: str, url: str, title: str, pipe: str, 
     }
 }
 
+/// Cierra el mpv en segundo plano sin bloquear el hilo UI (Windows).
+pub fn stop_async(pid: u32, pipe: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, tubo.win.WinTubo } {
+    if std.os.target() is .Windows {
+        tubo.win.ipc_watch("", 0u32)
+        if pid != 0u32 {
+            tubo.win.proc_stop_async(pipe, pid)
+        }
+        return
+    }
+    stop(pid, pipe)
+}
+
 /// Cierra el mpv que lanzamos: primero pide `quit` por IPC y, si no cierra,
 /// usa TerminateProcess (sin spawnear taskkill.exe en Windows).
 pub fn stop(pid: u32, pipe: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, tubo.win.WinTubo } {
@@ -487,4 +558,31 @@ pub fn stop(pid: u32, pipe: str) needs { std.sys.Process, std.sys.Fs, std.sys.Cl
     std.sys.arg(mut cmd, "$pid")
     std.sys.timeout(mut cmd, 2_000_000_000u64)
     let _ = try { std.sys.Process.run(cmd)? } catch { std.sys.IoError { .. } => return, std.sys.Nonzero { .. } => return }
+}
+
+/// Carpeta de descargas por defecto del usuario.
+pub fn downloads_dir() -> str needs { std.sys.Env, tubo.win.WinTubo } {
+    if std.os.target() is .Windows {
+        let d = tubo.win.downloads_dir()
+        if d.len() > 0u64 { return d }
+    }
+    match std.sys.Env.var("USERPROFILE") {
+        .Some(p) => { if p.len() > 0u64 { return std.path.join_in(flavor(), p, "Downloads") } }
+        .None => ()
+    }
+    match std.sys.Env.var("HOME") {
+        .Some(p) => { if p.len() > 0u64 { return std.path.join_in(flavor(), p, "Downloads") } }
+        .None => ()
+    }
+    ""
+}
+
+/// Une los argumentos de yt-dlp con `\n` para pasarlos sin ambiguedad a `win_tubo.c`.
+pub fn join_args_nl(args: Vec<str>) -> str {
+    let out = ""
+    for i in 0u64..args.len() {
+        if i > 0u64 { out.push("\n") }
+        out.push(args[i].clone())
+    }
+    out
 }

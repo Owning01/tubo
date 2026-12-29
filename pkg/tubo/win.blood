@@ -5,8 +5,10 @@ namespace tubo.win
 pub shareable extern service WinTubo {
     fn tb_win_proc_alive(pid: u32) -> i32 = "tb_win_proc_alive";
     fn tb_win_proc_kill(pid: u32) = "tb_win_proc_kill";
+    fn tb_win_proc_stop_async(pipe: [u8], pid: u32) = "tb_win_proc_stop_async";
     fn tb_win_clipboard_set(text: [u8]) -> i32 = "tb_win_clipboard_set";
     fn tb_win_ipc_send(pipe: [u8], line: [u8]) -> i32 = "tb_win_ipc_send";
+    fn tb_win_ipc_reset(start_ms: i64) = "tb_win_ipc_reset";
     fn tb_win_ipc_watch(pipe: [u8], pid: u32) = "tb_win_ipc_watch";
     fn tb_win_ipc_state(mut out: [i64]) -> i32 = "tb_win_ipc_state";
     fn tb_win_search_start(query: [u8], cont: [u8], ytdlp: [u8], tmpfile: [u8]) -> u64 = "tb_win_search_start";
@@ -40,7 +42,23 @@ pub shareable extern service WinTubo {
     fn tb_win_set_layout_mode(watch_open: i32, theater: i32, fs: i32, pip: i32, audio_only: i32) = "tb_win_set_layout_mode";
     fn tb_win_set_fullscreen(on: i32) = "tb_win_set_fullscreen";
     fn tb_win_set_pip(on: i32) = "tb_win_set_pip";
+    fn tb_win_pip_take_toggle() -> i32 = "tb_win_pip_take_toggle";
     fn tb_win_start_drag() = "tb_win_start_drag";
+    fn tb_win_downloads_dir(mut out: [u8]) -> u64 = "tb_win_downloads_dir";
+    fn tb_win_pick_folder(init: [u8], mut out: [u8]) -> u64 = "tb_win_pick_folder";
+    fn tb_win_open_folder(path: [u8]) -> i32 = "tb_win_open_folder";
+    fn tb_win_dl_probe_start(ytdlp: [u8], url: [u8]) -> u64 = "tb_win_dl_probe_start";
+    fn tb_win_dl_probe_poll(gen: u64) -> i32 = "tb_win_dl_probe_poll";
+    fn tb_win_dl_probe_len(gen: u64) -> u64 = "tb_win_dl_probe_len";
+    fn tb_win_dl_probe_copy(gen: u64, mut out: [u8]) -> u64 = "tb_win_dl_probe_copy";
+    fn tb_win_dl_start(ytdlp: [u8], args_nl: [u8]) -> u64 = "tb_win_dl_start";
+    fn tb_win_dl_cancel() = "tb_win_dl_cancel";
+    fn tb_win_dl_poll(gen: u64) -> i32 = "tb_win_dl_poll";
+    fn tb_win_dl_permille() -> i32 = "tb_win_dl_permille";
+    fn tb_win_dl_status_len() -> u64 = "tb_win_dl_status_len";
+    fn tb_win_dl_status_copy(mut out: [u8]) -> u64 = "tb_win_dl_status_copy";
+    fn tb_win_dl_file_len() -> u64 = "tb_win_dl_file_len";
+    fn tb_win_dl_file_copy(mut out: [u8]) -> u64 = "tb_win_dl_file_copy";
 }
 
 /// Estado en vivo reportado por mpv via IPC en segundo plano.
@@ -52,6 +70,7 @@ pub struct PlayerState {
     pub duration_ms: i64 = 0
     pub volume: i64 = 100
     pub muted: bool = false
+    pub eof: bool = false
 }
 
 pub fn proc_alive(pid: u32) -> bool needs { WinTubo } {
@@ -60,6 +79,11 @@ pub fn proc_alive(pid: u32) -> bool needs { WinTubo } {
 
 pub fn proc_kill(pid: u32) needs { WinTubo } {
     WinTubo.tb_win_proc_kill(pid)
+}
+
+pub fn proc_stop_async(pipe: str, pid: u32) needs { WinTubo } {
+    let p = std.bytes.of_str(pipe)
+    WinTubo.tb_win_proc_stop_async(p.view_of(), pid)
 }
 
 pub fn clipboard_set(text: str) -> bool needs { WinTubo } {
@@ -73,13 +97,17 @@ pub fn ipc_send(pipe: str, line: str) -> bool needs { WinTubo } {
     WinTubo.tb_win_ipc_send(p.view_of(), l.view_of()) != 0
 }
 
+pub fn ipc_reset(start_ms: i64) needs { WinTubo } {
+    WinTubo.tb_win_ipc_reset(start_ms)
+}
+
 pub fn ipc_watch(pipe: str, pid: u32) needs { WinTubo } {
     let p = std.bytes.of_str(pipe)
     WinTubo.tb_win_ipc_watch(p.view_of(), pid)
 }
 
 pub fn ipc_state() -> PlayerState needs { WinTubo } {
-    let buf = [0i64, 0i64, 0i64, 0i64, 100i64, 0i64]
+    let buf = [0i64, 0i64, 0i64, 0i64, 100i64, 0i64, 0i64]
     let n = WinTubo.tb_win_ipc_state(mut buf)
     if n < 6 {
         return PlayerState {}
@@ -91,6 +119,7 @@ pub fn ipc_state() -> PlayerState needs { WinTubo } {
         duration_ms: buf[3]
         volume: buf[4]
         muted: buf[5] != 0i64
+        eof: if n >= 7 { buf[6] != 0i64 } else { false }
     }
 }
 
@@ -269,6 +298,90 @@ pub fn set_pip(on: bool) needs { WinTubo } {
     WinTubo.tb_win_set_pip(if on { 1 } else { 0 })
 }
 
+pub fn pip_take_toggle() -> bool needs { WinTubo } {
+    WinTubo.tb_win_pip_take_toggle() != 0
+}
+
 pub fn start_drag() needs { WinTubo } {
     WinTubo.tb_win_start_drag()
+}
+
+pub fn downloads_dir() -> str needs { WinTubo } {
+    let buf = std.bytes.Bytes.zeroed(1024u64)
+    let sl = buf.slice_mut(0, 1024u64)
+    let n = WinTubo.tb_win_downloads_dir(mut sl)
+    if n == 0u64 { return "" }
+    std.text.from_utf8_lossy(buf.view_range(0, n))
+}
+
+pub fn pick_folder(initial: str) -> str needs { WinTubo } {
+    let init = std.bytes.of_str(initial)
+    let buf = std.bytes.Bytes.zeroed(1024u64)
+    let sl = buf.slice_mut(0, 1024u64)
+    let n = WinTubo.tb_win_pick_folder(init.view_of(), mut sl)
+    if n == 0u64 { return "" }
+    std.text.from_utf8_lossy(buf.view_range(0, n))
+}
+
+pub fn open_folder(path: str) -> bool needs { WinTubo } {
+    let b = std.bytes.of_str(path)
+    WinTubo.tb_win_open_folder(b.view_of()) != 0
+}
+
+pub fn dl_probe_start(ytdlp: str, url: str) -> u64 needs { WinTubo } {
+    let y = std.bytes.of_str(ytdlp)
+    let u = std.bytes.of_str(url)
+    WinTubo.tb_win_dl_probe_start(y.view_of(), u.view_of())
+}
+
+pub fn dl_probe_poll(gen: u64) -> i32 needs { WinTubo } {
+    WinTubo.tb_win_dl_probe_poll(gen)
+}
+
+pub fn dl_probe_take(gen: u64) -> str needs { WinTubo } {
+    let n = WinTubo.tb_win_dl_probe_len(gen)
+    if n == 0u64 { return "" }
+    let buf = std.bytes.Bytes.zeroed(n)
+    let sl = buf.slice_mut(0, n)
+    let got = WinTubo.tb_win_dl_probe_copy(gen, mut sl)
+    if got == 0u64 { return "" }
+    std.text.from_utf8_lossy(buf.view_range(0, got))
+}
+
+pub fn dl_start(ytdlp: str, args_nl: str) -> u64 needs { WinTubo } {
+    let y = std.bytes.of_str(ytdlp)
+    let a = std.bytes.of_str(args_nl)
+    WinTubo.tb_win_dl_start(y.view_of(), a.view_of())
+}
+
+pub fn dl_cancel() needs { WinTubo } {
+    WinTubo.tb_win_dl_cancel()
+}
+
+pub fn dl_poll(gen: u64) -> i32 needs { WinTubo } {
+    WinTubo.tb_win_dl_poll(gen)
+}
+
+pub fn dl_permille() -> i32 needs { WinTubo } {
+    WinTubo.tb_win_dl_permille()
+}
+
+pub fn dl_status() -> str needs { WinTubo } {
+    let n = WinTubo.tb_win_dl_status_len()
+    if n == 0u64 { return "" }
+    let buf = std.bytes.Bytes.zeroed(n)
+    let sl = buf.slice_mut(0, n)
+    let got = WinTubo.tb_win_dl_status_copy(mut sl)
+    if got == 0u64 { return "" }
+    std.text.from_utf8_lossy(buf.view_range(0, got))
+}
+
+pub fn dl_last_file() -> str needs { WinTubo } {
+    let n = WinTubo.tb_win_dl_file_len()
+    if n == 0u64 { return "" }
+    let buf = std.bytes.Bytes.zeroed(n)
+    let sl = buf.slice_mut(0, n)
+    let got = WinTubo.tb_win_dl_file_copy(mut sl)
+    if got == 0u64 { return "" }
+    std.text.from_utf8_lossy(buf.view_range(0, got))
 }
